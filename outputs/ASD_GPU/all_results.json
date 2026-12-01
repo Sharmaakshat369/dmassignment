@@ -1,0 +1,80 @@
+[
+    {
+        "dataset": "ASD",
+        "machine": "omi-7",
+        "seed": 42,
+        "best_epoch": 100,
+        "best_validation_loss": 8.712336753135503,
+        "threshold": 3.0,
+        "raw_metrics": {
+            "precision": 0.4528301886792453,
+            "recall": 0.27586206896551724,
+            "f1": 0.34285714285714286,
+            "true_positives": 24,
+            "false_positives": 29,
+            "false_negatives": 63
+        },
+        "point_adjusted_metrics": {
+            "precision": 0.75,
+            "recall": 1.0,
+            "f1": 0.8571428571428571,
+            "true_positives": 87,
+            "false_positives": 29,
+            "false_negatives": 0
+        },
+        "test_observations": 4320,
+        "test_anomalies": 87
+    },
+    {
+        "dataset": "ASD",
+        "machine": "omi-8",
+        "seed": 42,
+        "best_epoch": 100,
+        "best_validation_loss": 8.711583155254985,
+        "threshold": 3.0,
+        "raw_metrics": {
+            "precision": 0.3108108108108108,
+            "recall": 0.12234042553191489,
+            "f1": 0.17557251908396945,
+            "true_positives": 23,
+            "false_positives": 51,
+            "false_negatives": 165
+        },
+        "point_adjusted_metrics": {
+            "precision": 0.7733333333333333,
+            "recall": 0.925531914893617,
+            "f1": 0.8426150121065376,
+            "true_positives": 174,
+            "false_positives": 51,
+            "false_negatives": 14
+        },
+        "test_observations": 4320,
+        "test_anomalies": 188
+    },
+    {
+        "dataset": "ASD",
+        "machine": "omi-9",
+        "seed": 42,
+        "best_epoch": 100,
+        "best_validation_loss": 8.711616551598837,
+        "threshold": 3.0,
+        "raw_metrics": {
+            "precision": 0.4371859296482412,
+            "recall": 0.29292929292929293,
+            "f1": 0.3508064516129032,
+            "true_positives": 87,
+            "false_positives": 112,
+            "false_negatives": 210
+        },
+        "point_adjusted_metrics": {
+            "precision": 0.726161369193154,
+            "recall": 1.0,
+            "f1": 0.8413597733711047,
+            "true_positives": 297,
+            "false_positives": 112,
+            "false_negatives": 0
+        },
+        "test_observations": 4320,
+        "test_anomalies": 297
+    }
+]
