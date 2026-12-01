@@ -1,0 +1,26 @@
+{
+    "dataset": "ASD",
+    "machine": "omi-8",
+    "seed": 42,
+    "best_epoch": 100,
+    "best_validation_loss": 8.711583155254985,
+    "threshold": 3.0,
+    "raw_metrics": {
+        "precision": 0.3108108108108108,
+        "recall": 0.12234042553191489,
+        "f1": 0.17557251908396945,
+        "true_positives": 23,
+        "false_positives": 51,
+        "false_negatives": 165
+    },
+    "point_adjusted_metrics": {
+        "precision": 0.7733333333333333,
+        "recall": 0.925531914893617,
+        "f1": 0.8426150121065376,
+        "true_positives": 174,
+        "false_positives": 51,
+        "false_negatives": 14
+    },
+    "test_observations": 4320,
+    "test_anomalies": 188
+}
