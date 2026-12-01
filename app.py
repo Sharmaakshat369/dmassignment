@@ -15,18 +15,18 @@ import streamlit as st
 from dashboard_service import (
     DATASET_REGISTRY,
     DEFAULT_BEST_CHECKPOINT,
-    DEFAULT_LATEST_CHECKPOINT,
     DEFAULT_LOSS_PLOT,
     DIAGNOSIS_PLOT,
     EAS_PLOT,
-    LEGACY_1EPOCH_CKPT,
     STFE_DIAGRAM,
     DatasetSpec,
+    discover_experiments,
     evaluate_at_threshold,
     extract_kb_explorer_data,
+    extract_stfe_diagnostics,
     inspect_checkpoint_summary,
     load_archived_task588_csv,
-    load_smd_and_trainer,
+    load_dataset_and_trainer,
     load_training_history,
     run_smd_inference,
 )
@@ -196,11 +196,9 @@ PAGES = [
     "Knowledge Base Explorer",
 ]
 
-CHECKPOINT_CHOICES: Dict[str, Path] = {
-    "Best Validation Checkpoint (Epoch 23)": DEFAULT_BEST_CHECKPOINT,
-    "Latest Training Checkpoint (Epoch 23)": DEFAULT_LATEST_CHECKPOINT,
-    "Legacy Pre-Run Checkpoint (Epoch 1)": LEGACY_1EPOCH_CKPT,
-}
+@st.cache_data(show_spinner="Discovering EASTKB experiment checkpoints...")
+def cached_discover_experiments(dataset_name: Optional[str] = None, machine_id: Optional[str] = None):
+    return discover_experiments(dataset_name=dataset_name, machine_id=machine_id)
 
 
 def apply_dark_layout(fig: go.Figure, title: str = "", height: int = 380) -> go.Figure:
@@ -236,25 +234,37 @@ def render_metric_card(label: str, value: str, sub: str = "", accent: str = "#F8
     )
 
 
-@st.cache_resource(show_spinner="Loading SMD dataset and EASTKB checkpoint...")
-def cached_load_smd(machine_id: str, ckpt_path_str: str):
-    return load_smd_and_trainer(machine_id=machine_id, ckpt_path=Path(ckpt_path_str))
+@st.cache_resource(show_spinner="Loading dataset and EASTKB checkpoint...")
+def cached_load_dataset(dataset_name: str, machine_id: str, ckpt_path_str: str):
+    return load_dataset_and_trainer(
+        dataset_name=dataset_name,
+        machine_id=machine_id,
+        ckpt_path=Path(ckpt_path_str),
+    )
 
 
-@st.cache_data(show_spinner="Running EASTKB inference on SMD machine-1-1...")
-def cached_smd_inference(machine_id: str, ckpt_path_str: str):
-    ds, trainer, err = cached_load_smd(machine_id, ckpt_path_str)
+@st.cache_data(show_spinner="Running EASTKB inference...")
+def cached_inference(dataset_name: str, machine_id: str, ckpt_path_str: str):
+    ds, trainer, err = cached_load_dataset(dataset_name, machine_id, ckpt_path_str)
     if err or ds is None or trainer is None:
         return None, err
     return run_smd_inference(ds, trainer), None
 
 
 @st.cache_data(show_spinner="Extracting Knowledge Base representations...")
-def cached_kb_explorer(machine_id: str, ckpt_path_str: str):
-    ds, trainer, err = cached_load_smd(machine_id, ckpt_path_str)
+def cached_kb_explorer(dataset_name: str, machine_id: str, ckpt_path_str: str):
+    ds, trainer, err = cached_load_dataset(dataset_name, machine_id, ckpt_path_str)
     if err or ds is None or trainer is None:
         return None, err
     return extract_kb_explorer_data(ds, trainer, sample_windows=256), None
+
+
+@st.cache_data(show_spinner="Extracting STFE validation diagnostics...")
+def cached_stfe_diagnostics(dataset_name: str, machine_id: str, ckpt_path_str: str):
+    ds, trainer, err = cached_load_dataset(dataset_name, machine_id, ckpt_path_str)
+    if err or ds is None or trainer is None:
+        return None, err
+    return extract_stfe_diagnostics(ds, trainer, sample_windows=256), None
 
 
 def render_unintegrated_dataset_panel(spec: DatasetSpec):
@@ -310,22 +320,50 @@ with st.sidebar:
     machine_id = None
     if spec.integrated and spec.machines:
         machine_id = st.selectbox("Machine", spec.machines, index=0)
-        st.markdown('<span class="status-badge-blue">SMD machine-1-1 Ready</span>', unsafe_allow_html=True)
+        st.markdown(f'<span class="status-badge-blue">{dataset_name} {machine_id} Ready</span>', unsafe_allow_html=True)
     else:
         st.markdown('<span class="status-badge-warn">Not Yet Integrated</span>', unsafe_allow_html=True)
 
     st.divider()
-    st.markdown("**Checkpoint**")
-    ckpt_label = st.selectbox("Trained Weights", list(CHECKPOINT_CHOICES.keys()), index=0)
-    selected_ckpt_path = CHECKPOINT_CHOICES[ckpt_label]
+    st.markdown("**Experiment & Checkpoint**")
+    discovered_exps = (
+        cached_discover_experiments(dataset_name=dataset_name, machine_id=machine_id)
+        if spec.integrated and machine_id
+        else []
+    )
+    if discovered_exps:
+        exp_by_label = {exp["label"]: exp for exp in discovered_exps}
+        ckpt_label = st.selectbox("Experiment", list(exp_by_label.keys()), index=0, key="sidebar_experiment_select")
+        selected_exp = exp_by_label[ckpt_label]
+
+        variant_options: Dict[str, Path] = {}
+        if selected_exp.get("best_ckpt_path") is not None:
+            variant_options["Best Validation (.pt)"] = selected_exp["best_ckpt_path"]
+        if selected_exp.get("latest_ckpt_path") is not None and selected_exp.get("latest_ckpt_path") != selected_exp.get("best_ckpt_path"):
+            variant_options["Latest Epoch (.pt)"] = selected_exp["latest_ckpt_path"]
+        if len(variant_options) > 1:
+            variant_choice = st.radio("Checkpoint Variant", list(variant_options.keys()), index=0, horizontal=True)
+            selected_ckpt_path = variant_options[variant_choice]
+        else:
+            selected_ckpt_path = selected_exp["checkpoint_path"]
+    else:
+        selected_exp = None
+        ckpt_label = "No checkpoints discovered"
+        selected_ckpt_path = DEFAULT_BEST_CHECKPOINT
+
     ckpt_summary = inspect_checkpoint_summary(selected_ckpt_path)
 
     if ckpt_summary["exists"]:
         best_l = ckpt_summary["best_loss"]
         best_l_str = f"{best_l:.4f}" if isinstance(best_l, (int, float)) else "N/A"
+        exp_status = selected_exp["status"] if selected_exp else "Unknown"
+        exp_name = selected_exp["name"] if selected_exp else selected_ckpt_path.parent.name
+        badge_cls = "status-badge-warn" if (selected_exp and selected_exp["is_legacy"]) else "status-badge-blue"
+        st.markdown(f'<span class="{badge_cls}">{exp_status}</span>', unsafe_allow_html=True)
         st.caption(
+            f"Experiment: `{exp_name}`\n\n"
             f"Path: `{ckpt_summary['rel_path']}`\n\n"
-            f"Epochs: **{ckpt_summary['completed_epochs']} / 100** | Val Loss: **{best_l_str}**"
+            f"Completed Epochs: **{ckpt_summary['completed_epochs']}** | Best Val Loss: **{best_l_str}**"
         )
     else:
         st.error(ckpt_summary["error"])
@@ -343,41 +381,88 @@ active_page = st.session_state["nav_page"]
 
 # ---------------- Page A: Overview ----------------
 def page_overview():
+    active_target = f"{dataset_name} <code>{machine_id}</code>" if (spec.integrated and machine_id) else f"{dataset_name} (Unintegrated)"
     st.markdown(
-        """
+        f"""
         <div class="eastkb-header">
             <div class="eastkb-title">EASTKB: Enhanced Anomaly Simulation &amp; Triplet Contrastive Knowledge Base</div>
             <p class="eastkb-subtitle">
                 Self-supervised multivariate time-series anomaly detection architecture (Xia &amp; Mao, <em>Knowledge-Based Systems</em> 331, 2025).
-                Integrated on SMD <code>machine-1-1</code> with real checkpoint diagnostics.
+                Active target: {active_target} with real checkpoint diagnostics.
             </p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    st.markdown(
-        """
-        <div class="banner-experimental">
-            <strong>Detection Status — Experimental:</strong> Anomaly separation on SMD <code>machine-1-1</code> is not reliable yet
-            (Raw Test AUROC = <code>0.5417</code>, Raw F1 = <code>0.0000</code>, Point-Adjusted F1 = <code>0.0000</code> at thresholds
-            <code>1.5–3.0</code> after 23 epochs). See <strong>Training &amp; Evaluation</strong> and <strong>Knowledge Base Explorer</strong>
-            for measured root causes.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    c1, c2, c3, c4 = st.columns(4)
     epochs_done = ckpt_summary["completed_epochs"] if ckpt_summary["exists"] else 0
     best_val = ckpt_summary["best_loss"] if ckpt_summary["exists"] else None
     val_loss_text = f"{best_val:.4f}" if isinstance(best_val, (int, float)) else "Unavailable"
 
+    auroc_text = "Unavailable"
+    f1_sub = "No checkpoint loaded"
+    det_status = "Unintegrated"
+    det_accent = "#94A3B8"
+    banner_html = ""
+
+    if spec.integrated and machine_id and ckpt_summary["exists"]:
+        ds, trainer, load_err = cached_load_dataset(dataset_name, machine_id, str(selected_ckpt_path))
+        inf, inf_err = cached_inference(dataset_name, machine_id, str(selected_ckpt_path))
+        if inf is not None and ds is not None and not load_err and not inf_err:
+            eval_3 = evaluate_at_threshold(inf["norm_test_scores"], ds.test_labels, 3.0)
+            auroc_val = inf["auroc"]
+            auroc_text = f"{auroc_val:.4f}"
+            f1_sub = f"Exploratory (xi=3.0): Raw F1={eval_3['f1_raw']:.4f} | PA F1={eval_3['f1_adj']:.4f}"
+            det_status = "Exploratory"
+            det_accent = "#FBBF24" if auroc_val >= 0.7 else "#F87171"
+
+            if dataset_name == "SMD":
+                forensic_note = (
+                    "SMD <code>machine-1-1</code> is closed as an implementation &amp; diagnostic study; "
+                    "the forensic audit (Epoch 40 &amp; Epoch 100) documented TrKB slot collapse, AdaptiveFusion gate saturation, "
+                    "and STFE temporal collapse. Test metrics are exploratory only."
+                )
+            else:
+                forensic_note = (
+                    f"{dataset_name} <code>{machine_id}</code> checkpoint loaded from "
+                    f"<code>{ckpt_summary.get('rel_path', selected_ckpt_path.name)}</code>. "
+                    "Test metrics are exploratory and thresholds are not tuned on test labels."
+                )
+            banner_html = (
+                f'<div class="banner-experimental">'
+                f'<strong>Active Experiment ({ckpt_label}):</strong> '
+                f'Raw Test AUROC = <code>{auroc_text}</code>, Raw F1 = <code>{eval_3["f1_raw"]:.4f}</code>, '
+                f'Point-Adjusted F1 = <code>{eval_3["f1_adj"]:.4f}</code> at <code>xi = 3.0</code>. '
+                f'{forensic_note}'
+                f'</div>'
+            )
+        else:
+            det_status = "Load Error"
+            det_accent = "#F87171"
+            banner_html = (
+                f'<div class="banner-experimental">'
+                f'<strong>Checkpoint / Dataset Load Issue:</strong> {load_err or inf_err}'
+                f'</div>'
+            )
+    elif not spec.integrated:
+        banner_html = (
+            f'<div class="banner-unintegrated">'
+            f'<strong>{spec.name} Not Integrated:</strong> {spec.notes}'
+            f'</div>'
+        )
+
+    if banner_html:
+        st.markdown(banner_html, unsafe_allow_html=True)
+
+    c1, c2, c3, c4 = st.columns(4)
+    exp_status_sub = selected_exp["status"] if selected_exp else "No discovered experiment"
+    target_pts = f"{dataset_name} {machine_id} ({len(ds.test_raw):,} pts)" if (spec.integrated and machine_id and 'ds' in locals() and ds is not None) else f"{dataset_name} benchmark"
+
     with c1:
         render_metric_card(
             "Training Progress",
-            f"{epochs_done} / 100",
-            "Stopped via STOP flag within 90m CPU budget",
+            f"{epochs_done} / 100" if ckpt_summary["exists"] else "N/A",
+            exp_status_sub,
             accent="#60A5FA",
         )
     with c2:
@@ -389,17 +474,17 @@ def page_overview():
         )
     with c3:
         render_metric_card(
-            "Raw Test AUROC",
-            "0.5417" if ckpt_label.startswith("Best") else "Run Inference",
-            "SMD machine-1-1 (28,479 points)",
+            "Exploratory Test AUROC",
+            auroc_text,
+            target_pts,
             accent="#FBBF24",
         )
     with c4:
         render_metric_card(
-            "Detection Status",
-            "Experimental",
-            "F1 = 0.0000 at xi in [1.5, 3.0]",
-            accent="#F87171",
+            "Evaluation Status",
+            det_status,
+            f1_sub,
+            accent=det_accent,
         )
 
     st.markdown("#### Architecture Pipeline Summary")
@@ -458,7 +543,7 @@ def page_overview():
         if b4.button("Knowledge Base Explorer", width="stretch"):
             st.session_state["nav_page"] = "Knowledge Base Explorer"
             st.rerun()
-        st.caption("All charts use real data from local SMD files, saved histories, and checkpoint inference.")
+        st.caption("All charts use real data from local dataset files, saved histories, and checkpoint inference.")
 
 
 # ---------------- Page B: Anomaly Detection ----------------
@@ -481,23 +566,24 @@ def page_anomaly_detection():
         st.error(f"Cannot run inference: {ckpt_summary['error']}")
         return
 
-    ds, trainer, err = cached_load_smd(machine_id, str(selected_ckpt_path))
+    ds, trainer, err = cached_load_dataset(dataset_name, machine_id, str(selected_ckpt_path))
     if err or ds is None or trainer is None:
-        st.error(err or "Failed to load SMD dataset or checkpoint.")
+        st.error(err or f"Failed to load {dataset_name} dataset or checkpoint.")
         return
 
-    inf, inf_err = cached_smd_inference(machine_id, str(selected_ckpt_path))
+    inf, inf_err = cached_inference(dataset_name, machine_id, str(selected_ckpt_path))
     if inf_err or inf is None:
         st.error(inf_err or "Inference failed.")
         return
 
+    eval_ref = evaluate_at_threshold(inf["norm_test_scores"], ds.test_labels, 3.0)
     st.markdown(
         f"""
         <div class="banner-experimental">
-            <strong>Experimental Detector Notice ({ckpt_label}):</strong>
-            On SMD <code>{machine_id}</code>, this checkpoint produces Raw AUROC = <code>{inf['auroc']:.4f}</code>
-            and <code>0.0000</code> F1 at evaluated thresholds (<code>1.5–3.0</code>) because representation collapse and
-            latent norm mismatch dominate interior scores while boundary overlap points spike. Scores shown below are unmodified model outputs.
+            <strong>Exploratory Inference Notice ({ckpt_label}):</strong>
+            On {dataset_name} <code>{machine_id}</code>, this checkpoint produces Exploratory Raw AUROC = <code>{inf['auroc']:.4f}</code>,
+            Raw F1 = <code>{eval_ref['f1_raw']:.4f}</code>, and Point-Adjusted F1 = <code>{eval_ref['f1_adj']:.4f}</code> at <code>xi = 3.0</code>.
+            Scores shown below are unmodified model outputs; thresholds are not tuned on test labels.
         </div>
         """,
         unsafe_allow_html=True,
@@ -506,6 +592,9 @@ def page_anomaly_detection():
     total_len = len(ds.test_raw)
     norm_scores = inf["norm_test_scores"]
     raw_scores = inf["raw_test_scores"]
+    has_cluster = total_len > 15000
+    cluster_start = 15000 if has_cluster else 0
+    cluster_end = min(22000, total_len) if has_cluster else min(5000, total_len)
 
     # Controls row
     ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([1.2, 1.0, 1.0, 1.0])
@@ -513,10 +602,10 @@ def page_anomaly_detection():
         range_preset = st.selectbox(
             "View Preset",
             [
-                "Anomaly Cluster (15,000 - 22,000)",
-                "Full Test Series (0 - 28,479)",
-                "Start Boundary Spike (0 - 200)",
-                "End Boundary Spike (28,280 - 28,479)",
+                f"Focus Window ({cluster_start:,} - {cluster_end:,})",
+                f"Full Test Series (0 - {total_len:,})",
+                f"Start Boundary (0 - {min(200, total_len)})",
+                f"End Boundary ({max(0, total_len - 200):,} - {total_len:,})",
                 "Custom Range",
             ],
             index=0,
@@ -535,8 +624,8 @@ def page_anomaly_detection():
             help="Visual inspection threshold only; never tuned on test labels.",
         )
 
-    if range_preset.startswith("Anomaly Cluster"):
-        default_range = (15000, min(22000, total_len))
+    if range_preset.startswith("Focus Window"):
+        default_range = (cluster_start, cluster_end)
     elif range_preset.startswith("Full Test"):
         default_range = (0, total_len)
     elif range_preset.startswith("Start Boundary"):
@@ -544,7 +633,7 @@ def page_anomaly_detection():
     elif range_preset.startswith("End Boundary"):
         default_range = (max(0, total_len - 200), total_len)
     else:
-        default_range = (15000, min(22000, total_len))
+        default_range = (cluster_start, cluster_end)
 
     col_s1, col_s2 = st.columns([1.4, 1.0])
     with col_s1:
@@ -557,10 +646,11 @@ def page_anomaly_detection():
             disabled=(not range_preset.startswith("Custom")),
         )
     with col_s2:
+        n_channels = ds.test_raw.shape[1]
         selected_sensors = st.multiselect(
-            "Sensor Channels (0-37)",
-            options=list(range(ds.test_raw.shape[1])),
-            default=[0, 1, 2],
+            f"Sensor Channels (0-{n_channels - 1})",
+            options=list(range(n_channels)),
+            default=[i for i in (0, 1, 2) if i < n_channels],
             max_selections=4,
         )
 
@@ -599,7 +689,7 @@ def page_anomaly_detection():
                     fillcolor="rgba(239, 68, 68, 0.18)",
                     line_width=0,
                 )
-        apply_dark_layout(fig_sensor, f"SMD {machine_id} Telemetry ({sensor_mode})", height=320)
+        apply_dark_layout(fig_sensor, f"{dataset_name} {machine_id} Telemetry ({sensor_mode})", height=320)
         fig_sensor.update_xaxes(title_text="Test Timestamp")
         fig_sensor.update_yaxes(title_text="Value")
         st.plotly_chart(fig_sensor, width="stretch")
@@ -707,37 +797,43 @@ def page_anomaly_detection():
 
 # ---------------- Page C: Model Architecture ----------------
 def page_model_architecture():
+    n_vars = spec.n_vars
+    win = spec.window
+    stride = spec.stride
+    c_dim = spec.c_dim
+    pipeline_loader = "asd_pipeline.py" if dataset_name == "ASD" else "smd_pipeline.py"
+
     st.markdown(
-        """
+        f"""
         <div class="eastkb-header">
             <div class="eastkb-title">EASTKB Model Architecture</div>
-            <p class="eastkb-subtitle">End-to-end tensor transformations and module specifications across EAS, STFE, TrKB, and Test Scoring.</p>
+            <p class="eastkb-subtitle">End-to-end tensor transformations and module specifications for {spec.name} across EAS, STFE, TrKB, and Test Scoring.</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
     st.markdown(
-        """
+        f"""
         <div class="pipeline-grid">
             <div class="pipeline-box">
                 <h4>Input Window X<sub>a</sub></h4>
-                <p><strong>Shape:</strong> <code>(B, 16, 38)</code><br>Train-only standardized windows with stride <code>s = 4</code>.</p>
+                <p><strong>Shape:</strong> <code>(B, {win}, {n_vars})</code><br>Train-only standardized windows with stride <code>s = {stride}</code>.</p>
             </div>
             <div class="pipeline-arrow">&rarr;</div>
             <div class="pipeline-box">
                 <h4>EAS (eas.py)</h4>
-                <p><strong>Output:</strong> <code>X<sub>e</sub> &isin; (B, 16, 38)</code><br>Exogenous intercept (&theta; &isin; [11, 15]), disturbance S<sub>tr</sub> on 5 dims, refactor.</p>
+                <p><strong>Output:</strong> <code>X<sub>e</sub> &isin; (B, {win}, {n_vars})</code><br>Exogenous intercept (&epsilon; = {spec.epsilon}), disturbance S<sub>tr</sub> on {spec.d_dims} dims, refactor.</p>
             </div>
             <div class="pipeline-arrow">&rarr;</div>
             <div class="pipeline-box">
                 <h4>Parallel STFE (stfe.py)</h4>
-                <p><strong>Output:</strong> <code>Z &isin; (B, 16, 128)</code><br>TS + ST dual-path Transformers (D<sub>model</sub> = 64, 16 heads) + Linear(128, 128).</p>
+                <p><strong>Output:</strong> <code>Z &isin; (B, {win}, {c_dim})</code><br>TS + ST dual-path Transformers (D<sub>model</sub> = 64, {spec.heads} heads) + Linear({c_dim}, {c_dim}).</p>
             </div>
             <div class="pipeline-arrow">&rarr;</div>
             <div class="pipeline-box">
                 <h4>TrKB (trkb.py)</h4>
-                <p><strong>Memory:</strong> <code>3 &times; (300, 128)</code><br>Additive similarity &Theta;, adaptive fusion &gamma;, &beta;, and linear classifier head.</p>
+                <p><strong>Memory:</strong> <code>3 &times; (300, {c_dim})</code><br>Additive similarity &Theta;, adaptive fusion &gamma;, &beta;, and cross-query linear head.</p>
             </div>
             <div class="pipeline-arrow">&rarr;</div>
             <div class="pipeline-box" style="border-top-color:#EF4444;">
@@ -749,16 +845,16 @@ def page_model_architecture():
         unsafe_allow_html=True,
     )
 
-    st.markdown("#### Exact Tensor Shapes & Hyperparameters (SMD Configuration)")
+    st.markdown(f"#### Exact Tensor Shapes & Hyperparameters ({spec.name} Configuration)")
     arch_rows = [
-        {"Stage": "Dataset Pipeline (smd_pipeline.py)", "Input Shape": "(T, 38)", "Output Shape": "(B, 16, 38)", "Key Implementation Details": "80/20 chronological split; train-only standardization; zero-variance clamp; tail-covering windows"},
-        {"Stage": "EAS (eas.py)", "Input Shape": "(B, 16, 38)", "Output Shape": "(B, 16, 38)", "Key Implementation Details": "epsilon=10, d_dims=5, phi=1.0, noise_std=0.1; synthesizes S1-S6 anomalies from global donor pool"},
-        {"Stage": "STFE Temporal-Spatial Path (stfe.py)", "Input Shape": "(B, 16, 38)", "Output Shape": "(B, 16, 64)", "Key Implementation Details": "Linear(38->64)+PE -> Temporal Transformer(64,16h) -> Transpose(64,16)+PE -> Spatial Transformer(16,16h)"},
-        {"Stage": "STFE Spatial-Temporal Path (stfe.py)", "Input Shape": "(B, 16, 38)", "Output Shape": "(B, 16, 64)", "Key Implementation Details": "Transpose(38,16)+PE -> Spatial Transformer(16,16h) -> Transpose(16,38) -> Linear(38->64)+PE -> Temporal Transformer"},
-        {"Stage": "STFE Fusion (stfe.py)", "Input Shape": "2 x (B, 16, 64)", "Output Shape": "(B, 16, 128)", "Key Implementation Details": "Concat along last dim -> Linear(128, 128)"},
-        {"Stage": "TrKB Knowledge Read (trkb.py)", "Input Shape": "(B, 16, 128)", "Output Shape": "Z_hat (B, 16, 128), Theta (B, 16, 300)", "Key Implementation Details": "Three trainable (300, 128) bases: General, Normal, Abnormal; Bahdanau tanh additive similarity"},
-        {"Stage": "Adaptive Fusion & Head (trkb.py)", "Input Shape": "2 x (B, 16, 128)", "Output Shape": "Logits (B,)", "Key Implementation Details": "Linear(256->2)+Softmax gates specific vs general; mean-pool over L=16 -> Linear(128->1)"},
-        {"Stage": "4-Term Objective (trkb.py)", "Input Shape": "Z_norm, Z_abn", "Output Shape": "Scalar Loss", "Key Implementation Details": "lambdas = (0.5 L_spar, 1.0 L_contrast, 0.5 L_diversity, 1.0 L_cls); Adam lr=1e-4"},
+        {"Stage": f"Dataset Pipeline ({pipeline_loader})", "Input Shape": f"(T, {n_vars})", "Output Shape": f"(B, {win}, {n_vars})", "Key Implementation Details": "80/20 chronological split; train-only standardization; zero-variance clamp; tail-covering windows"},
+        {"Stage": "EAS (eas.py)", "Input Shape": f"(B, {win}, {n_vars})", "Output Shape": f"(B, {win}, {n_vars})", "Key Implementation Details": f"epsilon={spec.epsilon}, d_dims={spec.d_dims}, phi=1.0, noise_std=0.1; synthesizes S1-S6 anomalies from global donor pool"},
+        {"Stage": "STFE Temporal-Spatial Path (stfe.py)", "Input Shape": f"(B, {win}, {n_vars})", "Output Shape": f"(B, {win}, 64)", "Key Implementation Details": f"Linear({n_vars}->64)+PE -> Temporal Transformer(64,{spec.heads}h) -> Transpose(64,{win})+PE -> Spatial Transformer({win},{spec.heads}h)"},
+        {"Stage": "STFE Spatial-Temporal Path (stfe.py)", "Input Shape": f"(B, {win}, {n_vars})", "Output Shape": f"(B, {win}, 64)", "Key Implementation Details": f"Transpose({n_vars},{win})+PE -> Spatial Transformer({win},{spec.heads}h) -> Transpose({win},{n_vars}) -> Linear({n_vars}->64)+PE -> Temporal Transformer"},
+        {"Stage": "STFE Fusion (stfe.py)", "Input Shape": f"2 x (B, {win}, 64)", "Output Shape": f"(B, {win}, {c_dim})", "Key Implementation Details": f"Concat along last dim -> Linear({c_dim}, {c_dim})"},
+        {"Stage": "TrKB Knowledge Read (trkb.py)", "Input Shape": f"(B, {win}, {c_dim})", "Output Shape": f"Z_hat (B, {win}, {c_dim}), Theta (B, {win}, 300)", "Key Implementation Details": f"Three unit-normalized (300, {c_dim}) bases: General, Normal, Abnormal; Bahdanau tanh additive similarity"},
+        {"Stage": "Adaptive Fusion & Cross-Query Head (trkb.py)", "Input Shape": f"2 x (B, {win}, {c_dim})", "Output Shape": "Logits (B,)", "Key Implementation Details": f"Linear({2 * c_dim}->2)+Softmax gates specific vs general; cross-query read for L_cls; mean-pool over L={win} -> Linear({c_dim}->1)"},
+        {"Stage": "Multi-Term Objective & Calibration (trkb.py)", "Input Shape": "Z_norm, Z_abn", "Output Shape": "Scalar Loss", "Key Implementation Details": "Includes L_spar, L_balance (batch-marginal entropy), L_contrast, L_diversity, L_align, and L_cls; step_score_mean validation calibration"},
     ]
     st.dataframe(pd.DataFrame(arch_rows), hide_index=True, width="stretch")
 
@@ -779,32 +875,48 @@ def page_model_architecture():
 
 # ---------------- Page D: Training & Evaluation ----------------
 def page_training_evaluation():
+    target_desc = f"{dataset_name} {machine_id}" if (spec.integrated and machine_id) else dataset_name
     st.markdown(
-        """
+        f"""
         <div class="eastkb-header">
             <div class="eastkb-title">Training Curves &amp; Evaluation Artifacts</div>
-            <p class="eastkb-subtitle">Verified training loss logs (Epochs 1–23) and post-training evaluation on SMD machine-1-1.</p>
+            <p class="eastkb-subtitle">Verified training loss logs and post-training evaluation for <strong>{target_desc}</strong> ({ckpt_label}).</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    hist_meta, hist_df, hist_err = load_training_history()
+    if selected_exp is not None:
+        h_json = selected_exp.get("history_json_path")
+        h_csv = selected_exp.get("history_csv_path")
+        if h_json is not None or h_csv is not None:
+            hist_meta, hist_df, hist_err = load_training_history(
+                json_path=h_json if h_json is not None else Path("__missing__.json"),
+                csv_path=h_csv if h_csv is not None else Path("__missing__.csv"),
+            )
+        else:
+            hist_meta, hist_df, hist_err = None, None, "No training history JSON or CSV found in the selected experiment directory."
+    else:
+        hist_meta, hist_df, hist_err = None, None, "No experiment selected."
+
     if hist_err and hist_df is None:
-        st.error(hist_err)
+        st.info(hist_err)
     elif hist_df is not None and not hist_df.empty:
         completed = int(hist_meta.get("completed_epochs", len(hist_df))) if hist_meta else len(hist_df)
-        best_ep = int(hist_meta.get("best_epoch", hist_df["val_loss"].idxmin() + 1)) if hist_meta else int(hist_df.loc[hist_df["val_loss"].idxmin(), "epoch"])
+        target_ep = int(hist_meta.get("epochs_target", completed)) if hist_meta else completed
+        best_ep = int(hist_meta.get("best_epoch", int(hist_df.loc[hist_df["val_loss"].idxmin(), "epoch"]))) if hist_meta else int(hist_df.loc[hist_df["val_loss"].idxmin(), "epoch"])
         best_vl = float(hist_meta.get("best_val_loss", hist_df["val_loss"].min())) if hist_meta else float(hist_df["val_loss"].min())
         total_sec = float(hist_df["duration"].sum()) if "duration" in hist_df.columns else 0.0
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Completed Epochs", f"{completed} / 100")
+        c1.metric("Completed Epochs", f"{completed} / {max(completed, target_ep)}")
         c2.metric("Best Validation Loss", f"{best_vl:.4f}", f"Epoch {best_ep}")
-        c3.metric("Final Train Class Loss", f"{hist_df['train_cls'].iloc[-1]:.4f}")
-        c4.metric("Total Compute Time", f"{total_sec / 60.0:.1f} min")
+        c3.metric("Final Train Class Loss", f"{hist_df['train_cls'].iloc[-1]:.4f}" if "train_cls" in hist_df.columns else "N/A")
+        c4.metric("Total Compute Time", f"{total_sec / 60.0:.1f} min" if total_sec > 0 else "N/A")
 
-        show_archived = st.checkbox("Overlay archived interrupted run (task-588, Epochs 1-14)", value=False)
+        show_archived = False
+        if dataset_name == "SMD":
+            show_archived = st.checkbox("Overlay archived interrupted run (task-588, Epochs 1-14)", value=False)
         arch_df = load_archived_task588_csv() if show_archived else None
 
         col_l, col_r = st.columns(2)
@@ -814,41 +926,76 @@ def page_training_evaluation():
             fig_tot.add_trace(go.Scatter(x=hist_df["epoch"], y=hist_df["val_loss"], mode="lines+markers", name="Val Total Loss", line=dict(color="#38BDF8", width=2, dash="dash")))
             if arch_df is not None and not arch_df.empty:
                 fig_tot.add_trace(go.Scatter(x=arch_df["epoch"], y=arch_df["val_loss"], mode="lines", name="Archived task-588 Val", line=dict(color="#94A3B8", width=1.5, dash="dot")))
-            apply_dark_layout(fig_tot, "Total Training & Validation Loss (Eq. 27)", height=360)
+            apply_dark_layout(fig_tot, "Total Training & Validation Loss", height=360)
             fig_tot.update_xaxes(title_text="Epoch")
             fig_tot.update_yaxes(title_text="Loss")
             st.plotly_chart(fig_tot, width="stretch")
 
         with col_r:
             fig_comp = go.Figure()
-            fig_comp.add_trace(go.Scatter(x=hist_df["epoch"], y=hist_df["train_spar"], mode="lines+markers", name="Sparsity (L_spar)", line=dict(color="#3B82F6", width=2)))
-            fig_comp.add_trace(go.Scatter(x=hist_df["epoch"], y=hist_df["train_cont"], mode="lines+markers", name="Contrastive (L_contrast)", line=dict(color="#818CF8", width=2)))
-            fig_comp.add_trace(go.Scatter(x=hist_df["epoch"], y=hist_df["train_cls"], mode="lines+markers", name="Classification (L_cls)", line=dict(color="#F59E0B", width=2)))
-            fig_comp.add_trace(go.Scatter(x=hist_df["epoch"], y=hist_df["train_div"], mode="lines+markers", name="Diversity (L_diversity)", line=dict(color="#2DD4BF", width=2)))
+            comp_specs = [
+                ("train_spar", "Sparsity (L_spar)", "#3B82F6"),
+                ("train_balance", "Balance (L_balance)", "#A855F7"),
+                ("train_cont", "Contrastive (L_contrast)", "#818CF8"),
+                ("train_cls", "Classification (L_cls)", "#F59E0B"),
+                ("train_div", "Diversity (L_diversity)", "#2DD4BF"),
+                ("train_align", "Alignment (L_align)", "#FB7185"),
+            ]
+            for col_name, label, color in comp_specs:
+                if col_name in hist_df.columns:
+                    fig_comp.add_trace(go.Scatter(x=hist_df["epoch"], y=hist_df[col_name], mode="lines+markers", name=label, line=dict(color=color, width=2)))
             apply_dark_layout(fig_comp, "Individual Loss Components Across Epochs", height=360)
             fig_comp.update_xaxes(title_text="Epoch")
             fig_comp.update_yaxes(title_text="Component Value")
             st.plotly_chart(fig_comp, width="stretch")
 
+        entropy_cols = [
+            ("h_tok_nor", "H_tok Normal", "#3B82F6", "solid"),
+            ("h_marg_nor", "H_marg Normal", "#93C5FD", "dash"),
+            ("h_tok_abn", "H_tok Abnormal", "#EF4444", "solid"),
+            ("h_marg_abn", "H_marg Abnormal", "#FCA5A5", "dash"),
+            ("h_tok_gen", "H_tok General", "#38BDF8", "solid"),
+            ("h_marg_gen", "H_marg General", "#BAE6FD", "dash"),
+        ]
+        if any(col_name in hist_df.columns for col_name, _, _, _ in entropy_cols):
+            fig_ent = go.Figure()
+            for col_name, label, color, dash in entropy_cols:
+                if col_name in hist_df.columns:
+                    fig_ent.add_trace(
+                        go.Scatter(
+                            x=hist_df["epoch"],
+                            y=hist_df[col_name],
+                            mode="lines",
+                            name=label,
+                            line=dict(color=color, width=2, dash=dash),
+                        )
+                    )
+            apply_dark_layout(fig_ent, "KB Attention Entropy Trajectories (Per-Token H_tok vs Batch-Marginal H_marg)", height=340)
+            fig_ent.update_xaxes(title_text="Epoch")
+            fig_ent.update_yaxes(title_text="Shannon Entropy (nats)")
+            st.plotly_chart(fig_ent, width="stretch")
+
         with st.expander("View Per-Epoch Training History Table"):
             st.dataframe(hist_df, hide_index=True, width="stretch")
 
     st.divider()
-    st.markdown("#### Post-Training Evaluation & Score Distributions (SMD machine-1-1)")
+    st.markdown(f"#### Post-Training Evaluation & Score Distributions ({target_desc})")
     if not spec.integrated or machine_id is None:
         render_unintegrated_dataset_panel(spec)
+    elif not ckpt_summary["exists"]:
+        st.warning(ckpt_summary["error"])
     else:
-        inf, inf_err = cached_smd_inference(machine_id, str(selected_ckpt_path))
+        inf, inf_err = cached_inference(dataset_name, machine_id, str(selected_ckpt_path))
         if inf_err or inf is None:
             st.warning(inf_err or "Checkpoint inference unavailable.")
         else:
             st.dataframe(inf["threshold_table"], hide_index=True, width="stretch")
 
-            ds, trainer, _ = cached_load_smd(machine_id, str(selected_ckpt_path))
+            ds, trainer, _ = cached_load_dataset(dataset_name, machine_id, str(selected_ckpt_path))
             if ds is not None and trainer is not None:
                 norm_test = inf["norm_test_scores"]
                 labels = ds.test_labels.astype(bool)
-                zoom_interior = st.checkbox("Zoom histogram to interior [-2.5, 2.0] (excludes 8 boundary spikes up to 9.20)", value=True)
+                zoom_interior = st.checkbox("Zoom histogram to interior [-2.5, 2.0]", value=True)
                 fig_hist = go.Figure()
                 if zoom_interior:
                     bins_spec = dict(start=-2.5, end=2.0, size=0.08)
@@ -875,19 +1022,22 @@ def page_training_evaluation():
                 )
                 fig_hist.add_vline(x=1.5, line_dash="dash", line_color="#F59E0B", annotation_text="xi=1.5")
                 fig_hist.add_vline(x=3.0, line_dash="dot", line_color="#F8FAFC", annotation_text="xi=3.0")
-                apply_dark_layout(fig_hist, f"Test Normalized Score Distribution (AUROC = {inf['auroc']:.4f})", height=360)
+                apply_dark_layout(fig_hist, f"Test Normalized Score Distribution (Exploratory AUROC = {inf['auroc']:.4f})", height=360)
                 fig_hist.update_layout(barmode="overlay")
                 fig_hist.update_xaxes(title_text="Normalized Score (z-score vs Val)")
                 fig_hist.update_yaxes(title_text="Density")
                 st.plotly_chart(fig_hist, width="stretch")
 
-    col_img1, col_img2 = st.columns(2)
-    with col_img1:
-        if DEFAULT_LOSS_PLOT.exists():
-            st.image(str(DEFAULT_LOSS_PLOT), caption="Saved Training Loss Curves (training_loss_curves.png)", width="stretch")
-    with col_img2:
-        if DIAGNOSIS_PLOT.exists():
-            st.image(str(DIAGNOSIS_PLOT), caption="Diagnostic Score & Norm Analysis (anomaly_diagnosis_plots.png)", width="stretch")
+    loss_plot = selected_exp.get("loss_plot_path") if selected_exp else None
+    show_diag = (dataset_name == "SMD" and DIAGNOSIS_PLOT.exists())
+    if (loss_plot is not None and Path(loss_plot).exists()) or show_diag:
+        col_img1, col_img2 = st.columns(2)
+        with col_img1:
+            if loss_plot is not None and Path(loss_plot).exists():
+                st.image(str(loss_plot), caption=f"Saved Training Loss Curves ({Path(loss_plot).name})", width="stretch")
+        with col_img2:
+            if show_diag:
+                st.image(str(DIAGNOSIS_PLOT), caption="Diagnostic Score & Norm Analysis (anomaly_diagnosis_plots.png)", width="stretch")
 
 
 # ---------------- Page E: Knowledge Base Explorer ----------------
@@ -910,7 +1060,7 @@ def page_kb_explorer():
         st.error(f"Checkpoint unavailable: {ckpt_summary['error']}")
         return
 
-    kb, err = cached_kb_explorer(machine_id, str(selected_ckpt_path))
+    kb, err = cached_kb_explorer(dataset_name, machine_id, str(selected_ckpt_path))
     if err or kb is None:
         st.error(err or "Could not extract Knowledge Base state.")
         return
@@ -929,13 +1079,26 @@ def page_kb_explorer():
         f"General KB actual: {kb['entropies']['val']['General KB']:.4f}",
     )
 
+    max_u = kb["entropies"]["max_uniform"]
+    h_gen = kb["entropies"]["val"]["General KB"]
+    h_nor = kb["entropies"]["val"]["Normal KB"]
+    h_abn = kb["entropies"]["val"]["Abnormal KB"]
+
+    def _classify_entropy(h_val: float) -> str:
+        if h_val < 0.5:
+            return f"collapsed ({h_val:.4f} nats)"
+        if h_val < 0.9 * max_u:
+            return f"concentrated ({h_val:.4f} nats)"
+        return f"near-uniform ({h_val:.4f} nats)"
+
     st.markdown(
         f"""
         <div class="banner-experimental">
-            <strong>Observed Memory Behavior:</strong> On the loaded checkpoint, <strong>General KB</strong> collapsed onto a single slot
-            (entropy <code>{kb['entropies']['val']['General KB']:.4f}</code>), while <strong>Normal KB</strong> and <strong>Abnormal KB</strong>
-            attention remained uniform (<code>{kb['entropies']['val']['Normal KB']:.4f}</code> and <code>{kb['entropies']['val']['Abnormal KB']:.4f}</code>).
-            Mean branch logits on both validation normal and test anomaly inputs stay near <code>{kb['branch_logits']['normal_branch_on_val']:.3f}</code> (Normal branch)
+            <strong>Observed Memory Behavior ({dataset_name} {machine_id} — {ckpt_label}):</strong>
+            On validation normal windows, <strong>General KB</strong> is {_classify_entropy(h_gen)},
+            <strong>Normal KB</strong> is {_classify_entropy(h_nor)}, and
+            <strong>Abnormal KB</strong> is {_classify_entropy(h_abn)} (max uniform = <code>{max_u:.4f}</code> nats).
+            Mean branch logits on validation normal inputs are <code>{kb['branch_logits']['normal_branch_on_val']:.3f}</code> (Normal branch)
             and <code>{kb['branch_logits']['abnormal_branch_on_val']:.3f}</code> (Abnormal branch).
         </div>
         """,
@@ -1037,6 +1200,22 @@ def page_kb_explorer():
             f"Inter-KB mean pairwise L2 distances — Normal↔Abnormal: {kb['inter_kb_l2']['normal_to_abnormal_mean']:.3f}, "
             f"Normal↔General: {kb['inter_kb_l2']['normal_to_general_mean']:.3f}, "
             f"Abnormal↔General: {kb['inter_kb_l2']['abnormal_to_general_mean']:.3f}."
+        )
+
+    st.divider()
+    st.markdown("#### STFE Temporal Representation Diagnostics (Validation Only)")
+    stfe_diag, stfe_err = cached_stfe_diagnostics(dataset_name, machine_id, str(selected_ckpt_path))
+    if stfe_err or stfe_diag is None:
+        st.warning(stfe_err or "STFE validation diagnostics unavailable.")
+    else:
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Adjacent-Step Cosine", f"{stfe_diag['adj_step_cos_mean']:.4f}", "Mean cos(z_t, z_{t+1})")
+        s2.metric("Span (0 vs 15) Cosine", f"{stfe_diag['span_0_15_cos_mean']:.4f}", "Mean cos(z_0, z_15)")
+        s3.metric("Intra-Window Variance", f"{stfe_diag['intra_win_var']:.6f}", f"Inter-window: {stfe_diag['inter_win_var']:.6f}")
+        s4.metric("TS / ST Fusion Ratio", f"{stfe_diag['ts_to_st_ratio_pct']:.2f}%", f"||TS||={stfe_diag['out_ts_norm']:.3f} vs ||ST||={stfe_diag['out_st_norm']:.3f}")
+        st.caption(
+            f"Computed strictly on {stfe_diag['n_val_windows']} validation windows (no test data or labels accessed). "
+            f"Latent ||Z|| mean={stfe_diag['z_norm_mean']:.4f} (std={stfe_diag['z_norm_std']:.4f})."
         )
 
 

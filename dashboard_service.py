@@ -15,11 +15,15 @@ import torch
 
 from eastkb import point_adjust, precision_recall_f1
 from eastkb_system import EASTKBSystemConfig, EASTKBTrainer
+from asd_pipeline import ASDDataset, load_asd_dataset
 from smd_pipeline import SMDDataset, load_smd_dataset
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints" / "eastkb_smd_machine-1-1"
+CHECKPOINTS_ROOT = PROJECT_ROOT / "checkpoints"
+OUTPUTS_ROOT = PROJECT_ROOT / "outputs"
+LEGACY_CHECKPOINT_DIR = CHECKPOINTS_ROOT / "eastkb_smd_machine-1-1"
+DEFAULT_CHECKPOINT_DIR = LEGACY_CHECKPOINT_DIR
 DEFAULT_BEST_CHECKPOINT = DEFAULT_CHECKPOINT_DIR / "eastkb_best_machine-1-1.pt"
 DEFAULT_LATEST_CHECKPOINT = DEFAULT_CHECKPOINT_DIR / "eastkb_latest_machine-1-1.pt"
 DEFAULT_HISTORY_JSON = DEFAULT_CHECKPOINT_DIR / "training_history.json"
@@ -28,8 +32,8 @@ DEFAULT_LOSS_PLOT = DEFAULT_CHECKPOINT_DIR / "training_loss_curves.png"
 DIAGNOSIS_PLOT = PROJECT_ROOT / "anomaly_diagnosis_plots.png"
 STFE_DIAGRAM = PROJECT_ROOT / "stfe_architecture.png"
 EAS_PLOT = PROJECT_ROOT / "eas_visualizations.png"
-LEGACY_1EPOCH_CKPT = PROJECT_ROOT / "checkpoints" / "eastkb_best_machine-1-1.pt"
-ARCHIVED_TASK588_CSV = PROJECT_ROOT / "checkpoints" / "task588_interrupted_history.csv"
+LEGACY_1EPOCH_CKPT = CHECKPOINTS_ROOT / "eastkb_best_machine-1-1.pt"
+ARCHIVED_TASK588_CSV = CHECKPOINTS_ROOT / "task588_interrupted_history.csv"
 
 
 @dataclass(frozen=True)
@@ -62,7 +66,7 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
         epsilon=10,
         d_dims=5,
         c_dim=128,
-        status_label="Integrated (machine-1-1, Epoch 23 Checkpoint)",
+        status_label="Integrated (machine-1-1, SMD Ready)",
         notes="Local files verified under data/SMD/; 80/20 chronological split and train-only standardization.",
     ),
     "MSL": DatasetSpec(
@@ -127,8 +131,8 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
     ),
     "ASD": DatasetSpec(
         name="ASD",
-        integrated=False,
-        machines=[],
+        integrated=True,
+        machines=["omi-7", "omi-8", "omi-9"],
         n_vars=19,
         window=16,
         stride=8,
@@ -137,8 +141,8 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
         epsilon=5,
         d_dims=15,
         c_dim=128,
-        status_label="Not yet integrated / not evaluated",
-        notes="Paper Table 1 target: 19 variables, stride 8, epsilon=5, d=15, 4 heads.",
+        status_label="Integrated (omi-7, omi-8, omi-9 — Epoch 100 GPU)",
+        notes="Local .pkl files verified under data/ASD/; preserves [0, 1] scaling, 80/20 split, window=16, stride=8.",
     ),
 }
 
@@ -227,30 +231,227 @@ def inspect_checkpoint_summary(ckpt_path: Path = DEFAULT_BEST_CHECKPOINT) -> Dic
         return {"exists": False, "path": str(ckpt_path), "error": f"Failed to load checkpoint: {exc}"}
 
 
-def load_smd_and_trainer(
+def _is_legacy_checkpoint(completed_epochs: int, config: Dict[str, Any], is_root_file: bool = False) -> bool:
+    """Determines whether a checkpoint belongs to a legacy/pre-fix 1-epoch run based on metadata."""
+    if is_root_file or completed_epochs <= 1:
+        return True
+    required_keys = ("lambda_balance", "lambda_align", "normalize_representations", "use_cross_query_cls")
+    return not all(k in config for k in required_keys)
+
+
+def _inspect_experiment_candidate(
+    exp_name: str,
+    exp_dir: Path,
+    primary_ckpt: Path,
+    best_ckpt: Optional[Path] = None,
+    latest_ckpt: Optional[Path] = None,
+    is_root_file: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Reads verified metadata for a single discovered experiment directory or root checkpoint."""
+    if not primary_ckpt.exists():
+        return None
+    try:
+        payload = torch.load(primary_ckpt, map_location="cpu", weights_only=False)
+        if not isinstance(payload, dict) or "model_state_dict" not in payload:
+            return None
+    except Exception:
+        return None
+
+    history = payload.get("history", [])
+    config = payload.get("config", {})
+    if not isinstance(config, dict):
+        config = {}
+
+    completed_epochs = int(payload.get("completed_epochs", payload.get("epoch", len(history))))
+    raw_best_epoch = payload.get("best_epoch", len(history))
+    best_epoch = int(raw_best_epoch) if raw_best_epoch is not None else 0
+    best_loss = payload.get("best_loss")
+    if best_loss is not None:
+        best_loss = float(best_loss)
+
+    is_legacy = _is_legacy_checkpoint(completed_epochs, config, is_root_file=is_root_file)
+
+    history_json = (exp_dir / "training_history.json") if not is_root_file else None
+    history_csv = (exp_dir / "training_history.csv") if not is_root_file else None
+    loss_plot = (exp_dir / "training_loss_curves.png") if not is_root_file else None
+
+    return {
+        "name": exp_name,
+        "dir": exp_dir,
+        "checkpoint_path": primary_ckpt,
+        "best_ckpt_path": best_ckpt if (best_ckpt and best_ckpt.exists()) else None,
+        "latest_ckpt_path": latest_ckpt if (latest_ckpt and latest_ckpt.exists()) else None,
+        "rel_path": str(primary_ckpt.relative_to(PROJECT_ROOT)) if primary_ckpt.is_relative_to(PROJECT_ROOT) else str(primary_ckpt),
+        "size_mb": round(primary_ckpt.stat().st_size / (1024 * 1024), 2),
+        "completed_epochs": completed_epochs,
+        "best_epoch": best_epoch,
+        "best_loss": best_loss,
+        "score_mean": float(payload.get("score_mean", 0.0)),
+        "score_std": float(payload.get("score_std", 1.0)),
+        "has_step_calibration": payload.get("step_score_mean") is not None,
+        "dataset_name": str(config.get("dataset_name", "SMD")),
+        "machine_id": str(config.get("machine_id", "machine-1-1")),
+        "config": config,
+        "history_len": len(history),
+        "history_json_path": history_json if (history_json and history_json.exists()) else None,
+        "history_csv_path": history_csv if (history_csv and history_csv.exists()) else None,
+        "loss_plot_path": loss_plot if (loss_plot and loss_plot.exists()) else None,
+        "is_legacy": is_legacy,
+        "is_latest_completed": False,
+        "status": "Legacy" if is_legacy else "Completed",
+        "label": "",
+    }
+
+
+def _scan_ckpt_dir(exp_name: str, exp_dir: Path) -> Optional[Dict[str, Any]]:
+    """Inspects a single checkpoint directory containing eastkb_best_*.pt / eastkb_latest_*.pt."""
+    best_candidates = sorted(exp_dir.glob("eastkb_best_*.pt"))
+    latest_candidates = sorted(exp_dir.glob("eastkb_latest_*.pt"))
+    best_ckpt = best_candidates[0] if best_candidates else None
+    latest_ckpt = latest_candidates[0] if latest_candidates else None
+    primary = best_ckpt or latest_ckpt
+    if primary is None:
+        any_pts = sorted(exp_dir.glob("*.pt"))
+        primary = any_pts[0] if any_pts else None
+    if primary is None:
+        return None
+
+    return _inspect_experiment_candidate(
+        exp_name=exp_name,
+        exp_dir=exp_dir,
+        primary_ckpt=primary,
+        best_ckpt=best_ckpt,
+        latest_ckpt=latest_ckpt,
+        is_root_file=False,
+    )
+
+
+def discover_experiments(
+    checkpoints_root: Path = CHECKPOINTS_ROOT,
+    outputs_root: Optional[Path] = OUTPUTS_ROOT,
+    dataset_name: Optional[str] = None,
+    machine_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Dynamically discovers and sorts valid EASTKB experiment checkpoints by verified metadata."""
+    discovered: List[Dict[str, Any]] = []
+
+    if checkpoints_root.exists() and checkpoints_root.is_dir():
+        for child in sorted(checkpoints_root.iterdir(), key=lambda p: p.name):
+            if not child.is_dir():
+                continue
+            rec = _scan_ckpt_dir(child.name, child)
+            if rec is not None:
+                discovered.append(rec)
+
+        for root_pt in sorted(checkpoints_root.glob("*.pt"), key=lambda p: p.name):
+            rec = _inspect_experiment_candidate(
+                exp_name=root_pt.name,
+                exp_dir=checkpoints_root,
+                primary_ckpt=root_pt,
+                best_ckpt=root_pt,
+                latest_ckpt=None,
+                is_root_file=True,
+            )
+            if rec is not None:
+                discovered.append(rec)
+
+    if outputs_root is not None and outputs_root.exists() and outputs_root.is_dir():
+        for suite_dir in sorted(outputs_root.iterdir(), key=lambda p: p.name):
+            if not suite_dir.is_dir():
+                continue
+            for machine_dir in sorted(suite_dir.iterdir(), key=lambda p: p.name):
+                if not machine_dir.is_dir():
+                    continue
+                for seed_dir in sorted(machine_dir.iterdir(), key=lambda p: p.name):
+                    ckpt_dir = seed_dir / "checkpoints"
+                    if not ckpt_dir.is_dir():
+                        continue
+                    exp_name = f"{suite_dir.name}/{machine_dir.name}/{seed_dir.name}"
+                    rec = _scan_ckpt_dir(exp_name, ckpt_dir)
+                    if rec is not None:
+                        discovered.append(rec)
+
+    if dataset_name is not None:
+        discovered = [r for r in discovered if r["dataset_name"].upper() == dataset_name.upper()]
+    if machine_id is not None:
+        discovered = [r for r in discovered if r["machine_id"].lower() == machine_id.lower()]
+
+    discovered.sort(
+        key=lambda r: (
+            1 if r["is_legacy"] else 0,
+            -r["completed_epochs"],
+            0 if "GPU" in r["name"] else 1,
+            r["best_loss"] if r["best_loss"] is not None else float("inf"),
+            r["name"],
+        )
+    )
+
+    non_legacy = [r for r in discovered if not r["is_legacy"]]
+    if non_legacy:
+        non_legacy[0]["is_latest_completed"] = True
+        non_legacy[0]["status"] = "Latest Completed"
+
+    for r in discovered:
+        ep = r["completed_epochs"]
+        ep_unit = "epoch" if ep == 1 else "epochs"
+        if r["is_latest_completed"]:
+            tag = "Latest"
+        elif r["is_legacy"]:
+            tag = "Legacy"
+        else:
+            tag = "Completed"
+        r["label"] = f"{r['name']} — {ep} {ep_unit} ({tag})"
+
+    return discovered
+
+
+def get_default_experiment(
+    checkpoints_root: Path = CHECKPOINTS_ROOT,
+    outputs_root: Optional[Path] = OUTPUTS_ROOT,
+    dataset_name: Optional[str] = None,
+    machine_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Returns the highest-epoch non-legacy experiment discovered, or None if none exist."""
+    experiments = discover_experiments(
+        checkpoints_root=checkpoints_root,
+        outputs_root=outputs_root,
+        dataset_name=dataset_name,
+        machine_id=machine_id,
+    )
+    return experiments[0] if experiments else None
+
+
+def load_dataset_and_trainer(
+    dataset_name: str = "SMD",
     machine_id: str = "machine-1-1",
     ckpt_path: Path = DEFAULT_BEST_CHECKPOINT,
-) -> Tuple[Optional[SMDDataset], Optional[EASTKBTrainer], Optional[str]]:
-    """Loads validated SMD dataset and restores the trained EASTKBTrainer checkpoint."""
+) -> Tuple[Optional[Any], Optional[EASTKBTrainer], Optional[str]]:
+    """Loads validated SMD or ASD dataset and restores the trained EASTKBTrainer checkpoint."""
     if not ckpt_path.exists():
         return None, None, f"Checkpoint file missing: {ckpt_path}"
 
+    ds_upper = dataset_name.upper()
     try:
-        ds = load_smd_dataset(machine=machine_id, data_dir=PROJECT_ROOT / "data" / "SMD")
+        if ds_upper == "SMD":
+            ds = load_smd_dataset(machine=machine_id, data_dir=PROJECT_ROOT / "data" / "SMD")
+        elif ds_upper == "ASD":
+            ds = load_asd_dataset(machine=machine_id, data_dir=PROJECT_ROOT / "data" / "ASD")
+        else:
+            return None, None, f"Dataset {dataset_name} is not integrated."
     except Exception as exc:
-        return None, None, f"Failed to load SMD {machine_id}: {exc}"
+        return None, None, f"Failed to load {dataset_name} {machine_id}: {exc}"
 
     try:
         payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         raw_cfg = payload.get("config", {})
         cfg = EASTKBSystemConfig(
-            dataset_name=raw_cfg.get("dataset_name", "SMD"),
+            dataset_name=raw_cfg.get("dataset_name", ds_upper),
             machine_id=raw_cfg.get("machine_id", machine_id),
-            n_vars=int(raw_cfg.get("n_vars", 38)),
+            n_vars=int(raw_cfg.get("n_vars", 38 if ds_upper == "SMD" else 19)),
             window=int(raw_cfg.get("window", 16)),
-            stride=int(raw_cfg.get("stride", 4)),
+            stride=int(raw_cfg.get("stride", 4 if ds_upper == "SMD" else 8)),
             d_model=int(raw_cfg.get("d_model", 64)),
-            heads=int(raw_cfg.get("heads", 16)),
+            heads=int(raw_cfg.get("heads", 16 if ds_upper == "SMD" else 4)),
             layers=int(raw_cfg.get("layers", 1)),
             dropout=float(raw_cfg.get("dropout", 0.1)),
             slots=int(raw_cfg.get("slots", 300)),
@@ -262,8 +463,8 @@ def load_smd_and_trainer(
             use_cross_query_cls=bool(raw_cfg.get("use_cross_query_cls", False)),
             lambda_balance=float(raw_cfg.get("lambda_balance", 0.0)),
             lambda_align=float(raw_cfg.get("lambda_align", 0.0)),
-            epsilon=int(raw_cfg.get("epsilon", 10)),
-            d_dims=int(raw_cfg.get("d_dims", 5)),
+            epsilon=int(raw_cfg.get("epsilon", 10 if ds_upper == "SMD" else 5)),
+            d_dims=int(raw_cfg.get("d_dims", 5 if ds_upper == "SMD" else 15)),
             phi=float(raw_cfg.get("phi", 1.0)),
             noise_std=float(raw_cfg.get("noise_std", 0.1)),
             lr=float(raw_cfg.get("lr", 1e-4)),
@@ -279,6 +480,14 @@ def load_smd_and_trainer(
         return ds, trainer, None
     except Exception as exc:
         return None, None, f"Failed to restore EASTKB checkpoint {ckpt_path.name}: {exc}"
+
+
+def load_smd_and_trainer(
+    machine_id: str = "machine-1-1",
+    ckpt_path: Path = DEFAULT_BEST_CHECKPOINT,
+) -> Tuple[Optional[SMDDataset], Optional[EASTKBTrainer], Optional[str]]:
+    """Backward-compatible wrapper for loading SMD dataset and checkpoint."""
+    return load_dataset_and_trainer("SMD", machine_id, ckpt_path)
 
 
 def run_smd_inference(ds: SMDDataset, trainer: EASTKBTrainer) -> Dict[str, Any]:
@@ -467,4 +676,49 @@ def extract_kb_explorer_data(
             "var_pc1": float(var_explained[0] * 100.0),
             "var_pc2": float(var_explained[1] * 100.0),
         },
+    }
+
+
+@torch.no_grad()
+def extract_stfe_diagnostics(
+    ds: Any,
+    trainer: EASTKBTrainer,
+    sample_windows: int = 256,
+) -> Dict[str, Any]:
+    """Computes read-only STFE temporal variation & fusion pathway diagnostics on validation windows."""
+    trainer.model.eval()
+    n_val = min(sample_windows, len(ds.val_windows))
+    x_val = torch.from_numpy(ds.val_windows[:n_val])
+    stfe = trainer.model.stfe
+
+    x_ts = stfe.ts_encoder(x_val)
+    x_st = stfe.st_encoder(x_val)
+    z = stfe.fusion(torch.cat([x_ts, x_st], dim=-1))
+
+    fw = stfe.fusion.weight.detach()
+    d_mid = x_ts.size(-1)
+    out_ts = x_ts @ fw[:, :d_mid].T
+    out_st = x_st @ fw[:, d_mid:].T
+
+    u = torch.nn.functional.normalize(z, p=2, dim=-1, eps=1e-8)
+    adj_cos = float((u[:, :-1, :] * u[:, 1:, :]).sum(dim=-1).mean().item())
+    span_cos = float((u[:, 0, :] * u[:, -1, :]).sum(dim=-1).mean().item())
+    intra_win_var = float(z.var(dim=1, unbiased=False).mean().item())
+    inter_win_var = float(z.var(dim=0, unbiased=False).mean().item())
+    z_norms = z.norm(dim=-1)
+
+    out_ts_norm = float(out_ts.norm(dim=-1).mean().item())
+    out_st_norm = float(out_st.norm(dim=-1).mean().item())
+
+    return {
+        "n_val_windows": n_val,
+        "adj_step_cos_mean": adj_cos,
+        "span_0_15_cos_mean": span_cos,
+        "intra_win_var": intra_win_var,
+        "inter_win_var": inter_win_var,
+        "z_norm_mean": float(z_norms.mean().item()),
+        "z_norm_std": float(z_norms.std(unbiased=False).item()),
+        "out_ts_norm": out_ts_norm,
+        "out_st_norm": out_st_norm,
+        "ts_to_st_ratio_pct": float(100.0 * out_ts_norm / max(out_st_norm, 1e-12)),
     }
