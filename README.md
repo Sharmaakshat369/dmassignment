@@ -428,9 +428,9 @@ Results are saved under the corresponding entity and seed directories.
 
 ### 9.3 AIOps Experiment
 
-The AIOps dataset is currently being inspected and prepared.
+The AIOps KPI pipeline (`aiops_pipeline.py`), training/evaluation script (`train_aiops.py`), and pipeline/forward tests (`test_aiops_pipeline.py`, `test_aiops_forward.py`) are implemented and validated on the first KPI subsequence (`da10a69f-d836-3baa-ad40-3e548ecf1fbd`, 6,790 train / 1,697 val / 8,784 test observations).
 
-The dedicated AIOps preprocessing and training scripts will be documented here once their implementation and validation are complete.
+Ten 100-epoch training runs (`seed_42` through `seed_51`) are saved under `outputs/AIOps/first_kpi/`, with combined metrics in `outputs/AIOps/all_results.json`.
 
 ---
 
@@ -477,9 +477,9 @@ The implementation and experimental evaluation are being conducted dataset by da
 
 | Dataset | Implementation Status | Experimental Status |
 |---|---|---|
-| SMD | Implemented | Training and evaluation implemented |
-| ASD | Implemented | OMI-7, OMI-8, and OMI-9 experiments completed |
-| AIOps | Dataset inspection started | Pipeline and experiments pending |
+| SMD | Implemented & Dashboard-Integrated | `machine-1-1` trained (`smoke5`, `ep40`, `ep100`); forensic audit completed (`reports/epoch40_epoch100_three_issue_forensic_audit.md`) |
+| ASD | Implemented & Dashboard-Integrated | `omi-7`, `omi-8`, and `omi-9` trained (`outputs/ASD_GPU/`, `outputs/ASD/`, 100 epochs) |
+| AIOps | Implemented & Dashboard-Integrated | First KPI (`da10a69f-d836-3baa-ad40-3e548ecf1fbd`) trained across 10 seeds (`outputs/AIOps/first_kpi/seed_42`–`seed_51`, 100 epochs) |
 
 ### ASD Experimental Results
 
@@ -502,17 +502,12 @@ Further experimental analysis and comparison with the research paper remain part
 
 ---
 
-## 12. Future Work
+## 12. Remaining Work
 
-The following activities are planned for the continuation of this research project:
-
-- Complete AIOps dataset inspection and preprocessing.
-- Implement and validate the dedicated AIOps pipeline.
-- Train and evaluate EASTKB on AIOps.
-- Perform experiments across the required random seeds.
-- Compare experimental results across SMD, ASD, and AIOps.
-- Analyze the results against the configurations and reported findings of the original research paper.
-- Prepare final experimental tables and research documentation.
+- **Additional Paper Benchmarks:** `MSL`, `SWaT`, and `UCR` are listed as `Not yet integrated / not evaluated` in `dashboard_service.py` (no local datasets, loaders, or checkpoints yet).
+- **SMD Representation Diagnosis:** Address the unresolved TrKB slot collapse, AdaptiveFusion gate saturation, and STFE temporal collapse documented in `reports/epoch40_epoch100_three_issue_forensic_audit.md` if full paper reproduction on SMD is pursued.
+- **Test Device Guard:** Update `test_eastkb_system.py::test_full_training_graph_gradient_participation` to pass `device="cpu"` or move input tensors to `trainer.device` so it passes on CUDA-enabled machines.
+- **Cross-Benchmark Analysis:** Compare final experimental tables across SMD, ASD, and AIOps against the paper's reported findings.
 
 ---
 
