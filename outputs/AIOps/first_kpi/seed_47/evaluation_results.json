@@ -1,0 +1,30 @@
+{
+    "dataset": "AIOps",
+    "kpi_id": "da10a69f-d836-3baa-ad40-3e548ecf1fbd",
+    "seed": 47,
+    "best_epoch": 100,
+    "best_validation_loss": 2.635501596162904,
+    "threshold": 3.0,
+    "raw_metrics": {
+        "precision": 0.08847497089639116,
+        "recall": 0.7037037037037037,
+        "f1": 0.15718717683557396,
+        "true_positives": 76,
+        "false_positives": 783,
+        "false_negatives": 32
+    },
+    "point_adjusted_metrics": {
+        "precision": 0.12121212121212122,
+        "recall": 1.0,
+        "f1": 0.21621621621621626,
+        "true_positives": 108,
+        "false_positives": 783,
+        "false_negatives": 0
+    },
+    "train_observations": 6790,
+    "validation_observations": 1697,
+    "test_observations": 8784,
+    "train_anomalies": 77,
+    "validation_anomalies": 0,
+    "test_anomalies": 108
+}
