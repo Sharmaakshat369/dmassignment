@@ -25,7 +25,7 @@
     "noise_std": 0.1,
     "lr": 0.0001,
     "batch_size": 128,
-    "epochs": 100,
+    "epochs": 2,
     "patience": 5,
     "seed": 42,
     "device": "cpu"
@@ -43,7 +43,7 @@
       "train_cont": 6.398788998505153,
       "train_div": -0.0010631391373803244,
       "train_cls": 0.6898417718984656,
-      "duration": 109.01640129089355
+      "duration": 139.60977578163147
     }
   ]
 }
