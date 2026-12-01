@@ -32,18 +32,21 @@ def parse_args():
     parser.add_argument("--smoke-test", action="store_true", help="Run 2-epoch quick smoke test")
     parser.add_argument("--max-batches", type=int, default=None, help="Limit batches per epoch for smoke test")
     parser.add_argument("--epochs", type=int, default=100, help="Max training epochs (default: 100)")
-    parser.add_argument("--patience", type=int, default=5, help="Early stopping patience (default: 5)")
+    parser.add_argument("--patience", type=int, default=10, help="Early stopping patience if --early-stopping is set (default: 10)")
+    parser.add_argument("--early-stopping", action="store_true", help="Enable patience-based early stopping (disabled by default for full 100-epoch runs)")
     parser.add_argument("--batch-size", type=int, default=128, help="Batch size (default: 128)")
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate (default: 1e-4)")
     parser.add_argument("--slots", type=int, default=300, help="Number of slots per KB (default: 300)")
     parser.add_argument("--d-model", type=int, default=64, help="STFE D_model dimension (default: 64)")
     parser.add_argument("--heads", type=int, default=16, help="Attention heads (default: 16)")
+    parser.add_argument("--lambda-balance", type=float, default=0.5, help="Batch-marginal slot usage entropy balance weight (default: 0.5)")
+    parser.add_argument("--lambda-align", type=float, default=1.0, help="Euclidean reconstruction/alignment loss weight (default: 1.0)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument(
         "--checkpoint-dir",
         type=str,
-        default="checkpoints/eastkb_smd_machine-1-1",
-        help="Directory for checkpoints, history, and STOP flag (default: checkpoints/eastkb_smd_machine-1-1)",
+        default="checkpoints/eastkb_smd_machine-1-1_v2",
+        help="Directory for checkpoints, history, and STOP flag (default: checkpoints/eastkb_smd_machine-1-1_v2)",
     )
     parser.add_argument(
         "--resume",
@@ -92,10 +95,15 @@ def main():
         noise_std=0.1,
         tau=0.5,
         lambdas=(0.5, 1.0, 0.5, 1.0),
+        normalize_representations=True,
+        use_cross_query_cls=True,
+        lambda_balance=args.lambda_balance,
+        lambda_align=args.lambda_align,
         lr=args.lr,
         batch_size=args.batch_size,
         epochs=epochs,
         patience=args.patience,
+        early_stopping=args.early_stopping,
         seed=args.seed,
     )
 
@@ -103,10 +111,10 @@ def main():
     print("2. EASTKB ARCHITECTURE & HYPERPARAMETER CONFIGURATION")
     print("=" * 72)
     print(f"  STFE: window={cfg.window}, n_vars={cfg.n_vars}, d_model={cfg.d_model}, heads={cfg.heads}")
-    print(f"  TrKB: slots={cfg.slots}, c_dim={cfg.c_dim}, tau={cfg.tau}")
+    print(f"  TrKB: slots={cfg.slots}, c_dim={cfg.c_dim}, tau={cfg.tau}, norm_repr={cfg.normalize_representations}, cross_cls={cfg.use_cross_query_cls}")
     print(f"  EAS:  epsilon={cfg.epsilon}, d_dims={cfg.d_dims}, phi={cfg.phi}, noise_std={cfg.noise_std}")
-    print(f"  Loss Weights (lambda): {cfg.lambdas}")
-    print(f"  Optimizer: Adam (lr={cfg.lr}), Batch Size={cfg.batch_size}, Max Epochs={epochs}")
+    print(f"  Loss Weights (lambda): {cfg.lambdas} | lambda_balance={cfg.lambda_balance}, lambda_align={cfg.lambda_align}")
+    print(f"  Optimizer: Adam (lr={cfg.lr}), Batch Size={cfg.batch_size}, Max Epochs={epochs}, EarlyStopping={cfg.early_stopping}")
     print(f"  Checkpoint Dir: {args.checkpoint_dir}, Resume: {args.resume}, Stop Flag: {args.stop_flag or (args.checkpoint_dir + '/STOP')}")
 
     # 3. Instantiate Trainer & Execute Training
