@@ -801,7 +801,11 @@ def page_model_architecture():
     win = spec.window
     stride = spec.stride
     c_dim = spec.c_dim
-    pipeline_loader = "asd_pipeline.py" if dataset_name == "ASD" else "smd_pipeline.py"
+    pipeline_loader = (
+        "aiops_pipeline.py"
+        if dataset_name == "AIOps"
+        else ("asd_pipeline.py" if dataset_name == "ASD" else "smd_pipeline.py")
+    )
 
     st.markdown(
         f"""

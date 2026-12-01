@@ -15,6 +15,7 @@ import torch
 
 from eastkb import point_adjust, precision_recall_f1
 from eastkb_system import EASTKBSystemConfig, EASTKBTrainer
+from aiops_pipeline import AIOpsDataset, load_aiops_dataset
 from asd_pipeline import ASDDataset, load_asd_dataset
 from smd_pipeline import SMDDataset, load_smd_dataset
 
@@ -116,18 +117,18 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
     ),
     "AIOps": DatasetSpec(
         name="AIOps",
-        integrated=False,
-        machines=[],
+        integrated=True,
+        machines=["da10a69f-d836-3baa-ad40-3e548ecf1fbd"],
         n_vars=1,
         window=16,
         stride=8,
         batch_size=32,
         heads=4,
         epsilon=10,
-        d_dims=1,
-        c_dim=64,
-        status_label="Not yet integrated / not evaluated",
-        notes="Paper Table 1 target: univariate (1 variable), stride 8, D_model=32 (C=64), 4 heads.",
+        d_dims=5,
+        c_dim=128,
+        status_label="Integrated (da10a69f-d836-3baa-ad40-3e548ecf1fbd — Epoch 100 GPU)",
+        notes="Local files verified under data/AIOps/; first KPI subsequence (6,790 train / 1,697 val / 8,784 test), window=16, stride=8.",
     ),
     "ASD": DatasetSpec(
         name="ASD",
@@ -436,6 +437,8 @@ def load_dataset_and_trainer(
             ds = load_smd_dataset(machine=machine_id, data_dir=PROJECT_ROOT / "data" / "SMD")
         elif ds_upper == "ASD":
             ds = load_asd_dataset(machine=machine_id, data_dir=PROJECT_ROOT / "data" / "ASD")
+        elif ds_upper == "AIOPS":
+            ds = load_aiops_dataset(data_dir=PROJECT_ROOT / "data" / "AIOps")
         else:
             return None, None, f"Dataset {dataset_name} is not integrated."
     except Exception as exc:
