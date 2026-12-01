@@ -105,6 +105,85 @@ def test_end_to_end_smoke_training(tmp_path):
     assert trainer.history[0]["train_loss"] > 0.0
     assert trainer.score_mean != 0.0 or trainer.score_std != 1.0
 
-    # Verify checkpoint was written
-    saved_ckpt = Path(ckpt_dir) / f"eastkb_best_{cfg.machine_id}.pt"
-    assert saved_ckpt.exists()
+    # Verify checkpoints and history files were written
+    saved_best = Path(ckpt_dir) / f"eastkb_best_{cfg.machine_id}.pt"
+    saved_latest = Path(ckpt_dir) / f"eastkb_latest_{cfg.machine_id}.pt"
+    saved_json = Path(ckpt_dir) / "training_history.json"
+    saved_csv = Path(ckpt_dir) / "training_history.csv"
+    assert saved_best.exists()
+    assert saved_latest.exists()
+    assert saved_json.exists()
+    assert saved_csv.exists()
+
+
+def test_per_epoch_checkpoint_stop_flag_and_resume(tmp_path):
+    """Verify per-epoch latest/best checkpointing, stop-flag graceful stop, and checkpoint resume."""
+    import json
+
+    ds = load_smd_dataset("machine-1-1")
+    ds.train_windows = ds.train_windows[:16]
+    ds.val_windows = ds.val_windows[:8]
+
+    cfg = EASTKBSystemConfig(
+        slots=32, d_model=16, c_dim=32, heads=4,
+        batch_size=8, epochs=4, patience=5, lr=1e-3, seed=42
+    )
+    ckpt_dir = tmp_path / "resumable_ckpts"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    stop_flag = ckpt_dir / "STOP"
+    stop_flag.write_text("stop after epoch 1", encoding="utf-8")
+
+    # Phase 1: Train with stop flag present -> stops gracefully after epoch 1
+    trainer1 = EASTKBTrainer(cfg)
+    trainer1.fit(
+        ds,
+        max_epochs=4,
+        verbose=False,
+        checkpoint_dir=str(ckpt_dir),
+        stop_flag_file=stop_flag,
+    )
+
+    assert trainer1.current_epoch == 1
+    assert len(trainer1.history) == 1
+
+    latest_ckpt = ckpt_dir / f"eastkb_latest_{cfg.machine_id}.pt"
+    best_ckpt = ckpt_dir / f"eastkb_best_{cfg.machine_id}.pt"
+    hist_json = ckpt_dir / "training_history.json"
+    hist_csv = ckpt_dir / "training_history.csv"
+    assert latest_ckpt.exists()
+    assert best_ckpt.exists()
+    assert hist_json.exists()
+    assert hist_csv.exists()
+
+    latest_payload = torch.load(latest_ckpt, weights_only=False)
+    assert latest_payload["completed_epochs"] == 1
+    assert "optimizer_state_dict" in latest_payload
+    assert latest_payload["config"]["slots"] == 32
+
+    hist_data = json.loads(hist_json.read_text(encoding="utf-8"))
+    assert hist_data["completed_epochs"] == 1
+    assert len(hist_data["history"]) == 1
+
+    # Phase 2: Remove stop flag and resume from latest checkpoint up to epoch 3
+    stop_flag.unlink()
+    trainer2 = EASTKBTrainer(cfg)
+    trainer2.fit(
+        ds,
+        max_epochs=3,
+        verbose=False,
+        checkpoint_dir=str(ckpt_dir),
+        resume_from=latest_ckpt,
+        stop_flag_file=stop_flag,
+    )
+
+    assert trainer2.current_epoch == 3
+    assert len(trainer2.history) == 3
+    assert [h["epoch"] for h in trainer2.history] == [1, 2, 3]
+
+    resumed_payload = torch.load(latest_ckpt, weights_only=False)
+    assert resumed_payload["completed_epochs"] == 3
+    assert len(resumed_payload["history"]) == 3
+
+    hist_data_after = json.loads(hist_json.read_text(encoding="utf-8"))
+    assert hist_data_after["completed_epochs"] == 3
+    assert len(hist_data_after["history"]) == 3

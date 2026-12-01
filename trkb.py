@@ -192,9 +192,8 @@ class TripletKnowledgeBase(nn.Module):
             drop = nn.Dropout(p=self.cfg.augment_dropout)
             slots_pos = drop(slots)                              # (2S, C)
 
-            # Similarity between positive pairs: (2S,)
-            sim_pos = self.sim(slots.unsqueeze(1), slots_pos).squeeze(1)  # (2S,)
-            pos_logit = torch.diagonal(sim_pos, 0) / tau                  # (2S,)
+            # Similarity between positive pairs (diagonal elements add(pi_s, pi_s^+)): (2S,)
+            pos_logit = self.sim.v(torch.tanh(self.sim.wq(slots) + self.sim.wk(slots_pos))).squeeze(-1) / tau
 
             # Similarities among all slots (2S, 2S)
             all_logits = self.sim(slots, slots) / tau            # (2S, 2S)

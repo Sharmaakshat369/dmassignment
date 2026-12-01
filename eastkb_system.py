@@ -9,8 +9,9 @@ Reference:
 """
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Union
 import copy
+import csv
 import json
 import time
 
@@ -133,6 +134,10 @@ class EASTKBTrainer:
         self.eas = EnhancedAnomalySimulation(eas_cfg, seed=cfg.seed)
 
         self.history: List[Dict[str, Any]] = []
+        self.current_epoch: int = 0
+        self.best_loss: float = float("inf")
+        self.best_epoch: int = 0
+        self.bad_epochs: int = 0
         self.score_mean: float = 0.0
         self.score_std: float = 1.0
         self.optimal_threshold: float = 3.0
@@ -219,10 +224,22 @@ class EASTKBTrainer:
         max_batches: Optional[int] = None,
         verbose: bool = True,
         checkpoint_dir: str = "checkpoints",
+        resume_from: Optional[Union[str, Path]] = None,
+        stop_flag_file: Optional[Union[str, Path]] = None,
     ) -> "EASTKBTrainer":
         epochs = max_epochs or self.cfg.epochs
         ckpt_path = Path(checkpoint_dir)
         ckpt_path.mkdir(parents=True, exist_ok=True)
+
+        best_ckpt_path = ckpt_path / f"eastkb_best_{self.cfg.machine_id}.pt"
+        latest_ckpt_path = ckpt_path / f"eastkb_latest_{self.cfg.machine_id}.pt"
+        stop_flag_path = Path(stop_flag_file) if stop_flag_file else (ckpt_path / "STOP")
+
+        if resume_from is not None:
+            self.load_checkpoint(Path(resume_from), verbose=verbose)
+            if not best_ckpt_path.exists() and self.current_epoch > 0 and self.current_epoch == self.best_epoch:
+                self.save_checkpoint(best_ckpt_path, verbose=verbose)
+                self._save_history_files(ckpt_path)
 
         # Build PyTorch DataLoaders
         tr_tensor = torch.from_numpy(dataset.train_windows)
@@ -231,21 +248,28 @@ class EASTKBTrainer:
         tr_loader = DataLoader(TensorDataset(tr_tensor), batch_size=self.cfg.batch_size, shuffle=True)
         va_loader = DataLoader(TensorDataset(va_tensor), batch_size=self.cfg.batch_size, shuffle=False)
 
-        best_loss = float("inf")
-        best_state = None
-        bad_epochs = 0
+        best_state = copy.deepcopy(self.model.state_dict()) if (
+            self.current_epoch > 0 and self.current_epoch == self.best_epoch
+        ) else None
 
+        start_epoch = self.current_epoch + 1
         if verbose:
             print(f"Starting EASTKB Training on {self.cfg.dataset_name} ({self.cfg.machine_id})")
             print(f"Train windows: {len(tr_tensor)}, Val windows: {len(va_tensor)}, Device: {self.device}")
-            print(f"Parameters: epochs={epochs}, batch={self.cfg.batch_size}, lr={self.cfg.lr}")
+            print(f"Parameters: start_epoch={start_epoch}, max_epochs={epochs}, batch={self.cfg.batch_size}, lr={self.cfg.lr}")
+            print(f"Checkpoints: latest={latest_ckpt_path}, best={best_ckpt_path}")
+            print(f"Graceful stop flag path: {stop_flag_path}")
 
-        for epoch in range(1, epochs + 1):
+        if start_epoch > epochs and verbose:
+            print(f"Checkpoint already at epoch {self.current_epoch} (>= max_epochs={epochs}). Skipping training loop.")
+
+        for epoch in range(start_epoch, epochs + 1):
             t0 = time.time()
             train_m = self._train_epoch(tr_loader, tr_tensor, max_batches=max_batches)
             val_m = self._eval_epoch(va_loader, tr_tensor, max_batches=max_batches)
             duration = time.time() - t0
 
+            self.current_epoch = epoch
             record = {
                 "epoch": epoch,
                 "train_loss": train_m["total_loss"],
@@ -263,28 +287,44 @@ class EASTKBTrainer:
                       f"train_loss={train_m['total_loss']:.4f} "
                       f"(spar={train_m['l_spar']:.3f}, cont={train_m['l_contrast']:.3f}, "
                       f"div={train_m['l_diversity']:.3f}, cls={train_m['l_cls']:.3f}) | "
-                      f"val_loss={val_m['total_loss']:.4f}")
+                      f"val_loss={val_m['total_loss']:.4f}", flush=True)
 
-            # Early stopping & checkpointing
-            if val_m["total_loss"] < best_loss:
-                best_loss = val_m["total_loss"]
+            # Best validation checkpointing & early stopping state
+            if val_m["total_loss"] < self.best_loss:
+                self.best_loss = val_m["total_loss"]
+                self.best_epoch = epoch
                 best_state = copy.deepcopy(self.model.state_dict())
-                bad_epochs = 0
+                self.bad_epochs = 0
+                self.save_checkpoint(best_ckpt_path, verbose=verbose)
             else:
-                bad_epochs += 1
-                if bad_epochs >= self.cfg.patience:
-                    if verbose:
-                        print(f"Early stopping triggered after {epoch} epochs (patience={self.cfg.patience}).")
-                    break
+                self.bad_epochs += 1
+
+            # Always persist latest checkpoint and history after every completed epoch
+            self.save_checkpoint(latest_ckpt_path, verbose=verbose)
+            self._save_history_files(ckpt_path)
+
+            if self.bad_epochs >= self.cfg.patience:
+                if verbose:
+                    print(f"Early stopping triggered after {epoch} epochs (patience={self.cfg.patience}).", flush=True)
+                break
+
+            if stop_flag_path.exists():
+                if verbose:
+                    print(f"Graceful stop flag detected at {stop_flag_path} after epoch {epoch}. Stopping training.", flush=True)
+                break
 
         if best_state is not None:
             self.model.load_state_dict(best_state)
+        elif best_ckpt_path.exists():
+            best_payload = torch.load(best_ckpt_path, map_location=self.device, weights_only=False)
+            self.model.load_state_dict(best_payload["model_state_dict"])
 
-        # Calibrate score statistics on validation set for normalization (Eq. 29)
+        # Calibrate score statistics on validation set using best validation weights (Eq. 29)
         self._calibrate_score_statistics(dataset)
 
-        # Save checkpoint
-        self.save_checkpoint(ckpt_path / f"eastkb_best_{self.cfg.machine_id}.pt")
+        # Save calibrated best validation checkpoint (leaving latest checkpoint untouched as latest epoch)
+        self.save_checkpoint(best_ckpt_path, verbose=verbose, override_epoch=self.best_epoch or self.current_epoch)
+        self._save_history_files(ckpt_path)
         return self
 
     @torch.no_grad()
@@ -327,14 +367,107 @@ class EASTKBTrainer:
         norm_scores = (raw_scores - self.score_mean) / self.score_std
         return norm_scores
 
-    def save_checkpoint(self, path: Path):
+    def _save_history_files(self, output_dir: Path):
+        """Persists current configuration, progress, and per-epoch history to JSON and CSV."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        json_path = output_dir / "training_history.json"
+        json_tmp = output_dir / "training_history.json.tmp"
         payload = {
             "config": asdict(self.cfg),
+            "completed_epochs": self.current_epoch,
+            "best_epoch": self.best_epoch,
+            "best_val_loss": None if self.best_loss == float("inf") else self.best_loss,
+            "bad_epochs": self.bad_epochs,
+            "history": self.history,
+        }
+        json_tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        json_tmp.replace(json_path)
+
+        csv_path = output_dir / "training_history.csv"
+        csv_tmp = output_dir / "training_history.csv.tmp"
+        fieldnames = [
+            "epoch", "duration", "train_loss", "train_spar",
+            "train_cont", "train_div", "train_cls", "val_loss",
+        ]
+        with csv_tmp.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for row in self.history:
+                writer.writerow({k: row.get(k) for k in fieldnames})
+        csv_tmp.replace(csv_path)
+
+    def save_checkpoint(
+        self,
+        path: Union[str, Path],
+        verbose: bool = True,
+        override_epoch: Optional[int] = None,
+    ):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        payload = {
+            "config": asdict(self.cfg),
+            "epoch": override_epoch if override_epoch is not None else self.current_epoch,
+            "completed_epochs": self.current_epoch,
+            "best_loss": self.best_loss,
+            "best_epoch": self.best_epoch,
+            "bad_epochs": self.bad_epochs,
             "model_state_dict": self.model.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "rng_state": {
+                "torch": torch.get_rng_state(),
+                "eas_generator": self.eas.generator.get_state(),
+            },
             "score_mean": self.score_mean,
             "score_std": self.score_std,
             "optimal_threshold": self.optimal_threshold,
             "history": self.history,
         }
-        torch.save(payload, path)
-        print(f"Checkpoint successfully saved to {path}")
+        torch.save(payload, tmp_path)
+        tmp_path.replace(path)
+        if verbose:
+            print(f"Checkpoint successfully saved to {path}", flush=True)
+
+    def load_checkpoint(self, path: Union[str, Path], verbose: bool = True):
+        path = Path(path)
+        payload = torch.load(path, map_location=self.device, weights_only=False)
+        self.model.load_state_dict(payload["model_state_dict"], strict=True)
+        has_opt = "optimizer_state_dict" in payload
+        if has_opt:
+            self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        self.history = list(payload.get("history", []))
+        if "completed_epochs" in payload or "epoch" in payload:
+            self.current_epoch = int(payload.get("completed_epochs", payload.get("epoch", 0)))
+        elif self.history:
+            self.current_epoch = int(self.history[-1].get("epoch", len(self.history)))
+        else:
+            self.current_epoch = 0
+
+        if "best_loss" in payload:
+            self.best_loss = float(payload["best_loss"])
+            self.best_epoch = int(payload.get("best_epoch", 0))
+        elif self.history:
+            best_entry = min(self.history, key=lambda h: float(h.get("val_loss", float("inf"))))
+            self.best_loss = float(best_entry.get("val_loss", float("inf")))
+            self.best_epoch = int(best_entry.get("epoch", 0))
+        else:
+            self.best_loss = float("inf")
+            self.best_epoch = 0
+
+        self.bad_epochs = int(payload.get("bad_epochs", 0))
+        self.score_mean = float(payload.get("score_mean", 0.0))
+        self.score_std = float(payload.get("score_std", 1.0))
+        self.optimal_threshold = float(payload.get("optimal_threshold", 3.0))
+        rng_state = payload.get("rng_state")
+        if isinstance(rng_state, dict):
+            if "torch" in rng_state:
+                torch.set_rng_state(rng_state["torch"].cpu())
+            if "eas_generator" in rng_state:
+                self.eas.generator.set_state(rng_state["eas_generator"].cpu())
+        if verbose:
+            opt_msg = "" if has_opt else " [legacy checkpoint without optimizer_state_dict; Adam moments initialized fresh]"
+            print(
+                f"Resumed checkpoint from {path} "
+                f"(completed_epochs={self.current_epoch}, best_epoch={self.best_epoch}, best_loss={self.best_loss:.4f}){opt_msg}",
+                flush=True,
+            )

@@ -1,0 +1,184 @@
+{
+  "source_task_id": "4a9dc079-937a-45a8-9e2c-acfbb762b157/task-588",
+  "status": "stopped_before_completion",
+  "completed_epochs": 14,
+  "max_epochs": 100,
+  "total_logged_duration_sec": 5876.4,
+  "best_val_loss": 9.5546,
+  "best_val_epoch": 14,
+  "weights_saved": false,
+  "note": "Process stopped before completion; pre-edit code did not save per-epoch weights. Pre-existing 1-epoch checkpoint checkpoints/eastkb_best_machine-1-1.pt was preserved untouched.",
+  "config": {
+    "dataset_name": "SMD",
+    "machine_id": "machine-1-1",
+    "n_vars": 38,
+    "window": 16,
+    "stride": 4,
+    "d_model": 64,
+    "heads": 16,
+    "layers": 1,
+    "dropout": 0.1,
+    "slots": 300,
+    "c_dim": 128,
+    "tau": 0.5,
+    "lambdas": [
+      0.5,
+      1.0,
+      0.5,
+      1.0
+    ],
+    "contrast_mode": "self_augment",
+    "epsilon": 10,
+    "d_dims": 5,
+    "phi": 1.0,
+    "noise_std": 0.1,
+    "lr": 0.0001,
+    "batch_size": 128,
+    "max_epochs": 100,
+    "patience": 5,
+    "seed": 42,
+    "device": "cpu"
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "duration": 259.5,
+      "train_loss": 12.7914,
+      "train_spar": 11.407,
+      "train_cont": 6.399,
+      "train_div": -0.001,
+      "train_cls": 0.69,
+      "val_loss": 12.7883
+    },
+    {
+      "epoch": 2,
+      "duration": 242.5,
+      "train_loss": 12.7846,
+      "train_spar": 11.406,
+      "train_cont": 6.398,
+      "train_div": -0.001,
+      "train_cls": 0.684,
+      "val_loss": 12.7807
+    },
+    {
+      "epoch": 3,
+      "duration": 244.6,
+      "train_loss": 12.776,
+      "train_spar": 11.405,
+      "train_cont": 6.398,
+      "train_div": -0.001,
+      "train_cls": 0.676,
+      "val_loss": 12.7707
+    },
+    {
+      "epoch": 4,
+      "duration": 611.2,
+      "train_loss": 12.7636,
+      "train_spar": 11.402,
+      "train_cont": 6.398,
+      "train_div": -0.003,
+      "train_cls": 0.666,
+      "val_loss": 12.7544
+    },
+    {
+      "epoch": 5,
+      "duration": 561.3,
+      "train_loss": 12.7359,
+      "train_spar": 11.38,
+      "train_cont": 6.4,
+      "train_div": -0.016,
+      "train_cls": 0.654,
+      "val_loss": 12.701
+    },
+    {
+      "epoch": 6,
+      "duration": 575.9,
+      "train_loss": 12.6055,
+      "train_spar": 11.22,
+      "train_cont": 6.41,
+      "train_div": -0.105,
+      "train_cls": 0.639,
+      "val_loss": 12.4623
+    },
+    {
+      "epoch": 7,
+      "duration": 578.7,
+      "train_loss": 12.3285,
+      "train_spar": 10.856,
+      "train_cont": 6.41,
+      "train_div": -0.258,
+      "train_cls": 0.62,
+      "val_loss": 12.2189
+    },
+    {
+      "epoch": 8,
+      "duration": 632.1,
+      "train_loss": 12.1269,
+      "train_spar": 10.566,
+      "train_cont": 6.397,
+      "train_div": -0.306,
+      "train_cls": 0.599,
+      "val_loss": 12.0241
+    },
+    {
+      "epoch": 9,
+      "duration": 614.9,
+      "train_loss": 11.8642,
+      "train_spar": 10.094,
+      "train_cont": 6.396,
+      "train_div": -0.311,
+      "train_cls": 0.577,
+      "val_loss": 11.6606
+    },
+    {
+      "epoch": 10,
+      "duration": 318.9,
+      "train_loss": 11.4127,
+      "train_spar": 9.242,
+      "train_cont": 6.396,
+      "train_div": -0.316,
+      "train_cls": 0.553,
+      "val_loss": 11.0708
+    },
+    {
+      "epoch": 11,
+      "duration": 217.4,
+      "train_loss": 10.484,
+      "train_spar": 7.44,
+      "train_cont": 6.398,
+      "train_div": -0.324,
+      "train_cls": 0.528,
+      "val_loss": 9.8365
+    },
+    {
+      "epoch": 12,
+      "duration": 329.2,
+      "train_loss": 9.6888,
+      "train_spar": 5.897,
+      "train_cont": 6.397,
+      "train_div": -0.327,
+      "train_cls": 0.507,
+      "val_loss": 9.6033
+    },
+    {
+      "epoch": 13,
+      "duration": 372.9,
+      "train_loss": 9.6008,
+      "train_spar": 5.767,
+      "train_cont": 6.39,
+      "train_div": -0.328,
+      "train_cls": 0.491,
+      "val_loss": 9.5808
+    },
+    {
+      "epoch": 14,
+      "duration": 317.3,
+      "train_loss": 9.5772,
+      "train_spar": 5.742,
+      "train_cont": 6.394,
+      "train_div": -0.329,
+      "train_cls": 0.476,
+      "val_loss": 9.5546
+    }
+  ]
+}
