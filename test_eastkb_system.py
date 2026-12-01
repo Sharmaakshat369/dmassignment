@@ -64,24 +64,149 @@ def test_full_training_graph_gradient_participation():
 
 
 def test_four_term_loss_objective_weights():
-    """Verify that all four loss terms are non-zero and weighted by lambdas."""
-    cfg = EASTKBSystemConfig(
+    """Verify exact weighting in strict 4-term mode and refined balance+align mode."""
+    cfg_base = EASTKBSystemConfig(
         slots=30, d_model=16, c_dim=32, heads=4, batch_size=4,
-        lambdas=(0.5, 1.0, 0.5, 1.0)
+        lambdas=(0.5, 1.0, 0.5, 1.0), lambda_balance=0.0, lambda_align=0.0,
     )
-    model = CompleteEASTKB(cfg)
-
+    model_base = CompleteEASTKB(cfg_base)
     x_norm = torch.randn(4, 16, 38)
     x_abn = torch.randn(4, 16, 38)
 
+    loss_b, db = model_base.forward_loss(x_norm, x_abn)
+    assert db["l_spar"] > 0.0 and db["l_contrast"] > 0.0 and db["l_cls"] > 0.0
+    expected_base = 0.5 * db["l_spar"] + 1.0 * db["l_contrast"] + 0.5 * db["l_diversity"] + 1.0 * db["l_cls"]
+    assert abs(loss_b.item() - expected_base) < 1e-4
+
+    cfg_ref = EASTKBSystemConfig(
+        slots=30, d_model=16, c_dim=32, heads=4, batch_size=4,
+        lambdas=(0.5, 1.0, 0.5, 1.0), lambda_balance=0.5, lambda_align=1.0,
+    )
+    model_ref = CompleteEASTKB(cfg_ref)
+    loss_r, dr = model_ref.forward_loss(x_norm, x_abn)
+    expected_ref = (
+        0.5 * dr["l_spar"] + 1.0 * dr["l_contrast"] + 0.5 * dr["l_diversity"] + 1.0 * dr["l_cls"]
+        + 0.5 * dr["l_balance"] + 1.0 * dr["l_align"]
+    )
+    assert abs(loss_r.item() - expected_ref) < 1e-4
+
+
+def test_cross_query_cls_gradients_reach_stfe():
+    """Prove L_cls alone delivers finite non-zero gradients to STFE parameters."""
+    cfg = EASTKBSystemConfig(
+        slots=30, d_model=16, c_dim=32, heads=4, batch_size=4,
+        lambdas=(0.0, 0.0, 0.0, 1.0),
+        lambda_balance=0.0,
+        lambda_align=0.0,
+        use_cross_query_cls=True,
+    )
+    model = CompleteEASTKB(cfg)
+    x_norm = torch.randn(4, 16, 38)
+    x_abn = x_norm + 2.0 * torch.randn_like(x_norm)
+
     loss, d = model.forward_loss(x_norm, x_abn)
+    loss.backward()
 
-    assert d["l_spar"] > 0.0
-    assert d["l_contrast"] > 0.0
-    assert d["l_cls"] > 0.0
+    assert torch.isfinite(loss)
+    assert abs(loss.item() - d["l_cls"]) < 1e-5
+    assert model.stfe.fusion.weight.grad is not None and model.stfe.fusion.weight.grad.abs().sum() > 0
+    assert model.stfe.ts_encoder.embed_time.weight.grad is not None and model.stfe.ts_encoder.embed_time.weight.grad.abs().sum() > 0
+    assert model.stfe.st_encoder.embed_time.weight.grad is not None and model.stfe.st_encoder.embed_time.weight.grad.abs().sum() > 0
 
-    expected = 0.5 * d["l_spar"] + 1.0 * d["l_contrast"] + 0.5 * d["l_diversity"] + 1.0 * d["l_cls"]
-    assert abs(loss.item() - expected) < 1e-4
+
+def test_positional_calibration_removes_bias_at_boundary_and_interior(tmp_path):
+    """Verify validation-only per-step calibration removes positional boundary/phase spikes while preserving anomalies."""
+    from eastkb import sliding_windows
+    from smd_pipeline import SMDDataset
+
+    rng = np.random.default_rng(7)
+    T = 128
+    L, stride = 16, 4
+    bias = np.linspace(8.0, 14.5, L, dtype=np.float32)
+
+    val_series = rng.normal(0.0, 0.01, size=(T, 38)).astype(np.float32)
+    test_series = rng.normal(0.0, 0.01, size=(T, 38)).astype(np.float32)
+    # Inject +1.0 anomaly at boundary (t=0..2) and interior (t=64..67) in test_series channel 0
+    test_series[0:3, 0] += 1.0
+    test_series[64:68, 0] += 1.0
+
+    val_w, val_s = sliding_windows(val_series, L, stride)
+    test_w, test_s = sliding_windows(test_series, L, stride)
+
+    cfg = EASTKBSystemConfig(slots=16, d_model=16, c_dim=32, heads=4, batch_size=8, early_stopping=False)
+    trainer = EASTKBTrainer(cfg)
+
+    # Mock score_batch with strong intra-window positional bias + channel 0 anomaly signal
+    bias_tensor = torch.from_numpy(bias)[None, :]
+    def fake_score_batch(x: torch.Tensor) -> torch.Tensor:
+        return bias_tensor.to(x.device) + x[:, :, 0]
+
+    trainer.model.score_batch = fake_score_batch
+
+    dummy_ds = SMDDataset(
+        machine_id="synthetic",
+        train_raw=val_series,
+        test_raw=test_series,
+        test_labels=np.zeros(T, dtype=int),
+        train_split_raw=val_series,
+        val_split_raw=val_series,
+        train_split_scaled=val_series,
+        val_split_scaled=val_series,
+        test_scaled=test_series,
+        mean=np.zeros(38, dtype=np.float32),
+        std=np.ones(38, dtype=np.float32),
+        zero_std_indices=np.array([], dtype=int),
+        train_windows=val_w,
+        train_starts=val_s,
+        val_windows=val_w,
+        val_starts=val_s,
+        test_windows=test_w,
+        test_starts=test_s,
+        anomaly_segments=[],
+    )
+
+    trainer._calibrate_score_statistics(dummy_ds)
+    assert trainer.step_score_mean is not None
+    assert np.allclose(trainer.step_score_mean, bias, atol=0.05)
+
+    val_norm = trainer.score_series(val_w, val_s, T)
+    assert np.max(np.abs(val_norm)) < 3.0, f"Boundary/interior val spike exceeded 3-sigma: max={np.max(np.abs(val_norm))}"
+
+    test_norm = trainer.score_series(test_w, test_s, T)
+    # Unperturbed edge (t=T-1) stays normal, while both injected anomalies stand out cleanly
+    assert abs(test_norm[T - 1]) < 3.0
+    assert test_norm[0] > 3.0 and test_norm[65] > 3.0
+
+    # Verify checkpoint persistence and legacy checkpoint fallback
+    ckpt_path = tmp_path / "calib_ckpt.pt"
+    trainer.save_checkpoint(ckpt_path, verbose=False)
+    trainer2 = EASTKBTrainer(cfg)
+    trainer2.load_checkpoint(ckpt_path, verbose=False)
+    assert trainer2.step_score_mean is not None and np.allclose(trainer2.step_score_mean, trainer.step_score_mean)
+
+    payload = torch.load(ckpt_path, weights_only=False)
+    payload.pop("step_score_mean", None)
+    legacy_path = tmp_path / "legacy_ckpt.pt"
+    torch.save(payload, legacy_path)
+    trainer3 = EASTKBTrainer(cfg)
+    trainer3.load_checkpoint(legacy_path, verbose=False)
+    assert trainer3.step_score_mean is None
+
+
+def test_early_stopping_disabled_runs_all_epochs(tmp_path):
+    """Verify early_stopping=False continues through max_epochs even if patience=1."""
+    ds = load_smd_dataset("machine-1-1")
+    ds.train_windows = ds.train_windows[:16]
+    ds.val_windows = ds.val_windows[:8]
+
+    cfg = EASTKBSystemConfig(
+        slots=16, d_model=16, c_dim=32, heads=4,
+        batch_size=8, epochs=3, patience=1, early_stopping=False, lr=1e-3,
+    )
+    trainer = EASTKBTrainer(cfg)
+    trainer.fit(ds, max_epochs=3, verbose=False, checkpoint_dir=str(tmp_path / "no_es"))
+    assert trainer.current_epoch == 3
+    assert len(trainer.history) == 3
 
 
 def test_end_to_end_smoke_training(tmp_path):

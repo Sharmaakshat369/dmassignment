@@ -158,3 +158,77 @@ def test_smd_exact_dimensions():
 
     assert torch.isfinite(total_loss)
     assert scores.shape == (8, 16)
+
+
+def test_per_token_and_marginal_entropy_tracked_separately():
+    """Verify per-token entropy (l_spar) and batch-marginal entropy (h_marg_*) are tracked separately."""
+    cfg = TrKBConfig(slots=64, c_dim=32, lambda_balance=0.5, lambda_align=1.0)
+    trkb = TripletKnowledgeBase(cfg)
+
+    z_norm = torch.randn(8, 16, 32)
+    z_abn = torch.randn(8, 16, 32)
+    loss, d = trkb.compute_total_loss(z_norm, z_abn)
+
+    assert torch.isfinite(loss)
+    for k in ("l_spar", "l_balance", "l_align", "h_tok_nor", "h_tok_abn", "h_tok_gen", "h_marg_nor", "h_marg_abn", "h_marg_gen"):
+        assert k in d and torch.isfinite(torch.tensor(d[k]))
+
+    # Jensen's inequality: marginal entropy >= mean per-token entropy
+    assert d["h_marg_nor"] + 1e-5 >= d["h_tok_nor"]
+    assert d["h_marg_abn"] + 1e-5 >= d["h_tok_abn"]
+    assert d["h_marg_gen"] + 1e-5 >= d["h_tok_gen"]
+
+
+def test_normalization_scale_invariance_and_finite_gradients():
+    """Verify consistent unit normalization across sim, align, and anomaly_score."""
+    cfg = TrKBConfig(slots=32, c_dim=64, normalize_representations=True, lambda_balance=0.5, lambda_align=1.0)
+    trkb = TripletKnowledgeBase(cfg)
+    trkb.eval()
+
+    z = torch.randn(4, 16, 64, requires_grad=True)
+    z_big = z * 10.0
+    z_small = z * 0.05
+
+    s_base = trkb.anomaly_score(z)
+    s_big = trkb.anomaly_score(z_big)
+    s_small = trkb.anomaly_score(z_small)
+
+    assert torch.allclose(s_base, s_big, atol=1e-5)
+    assert torch.allclose(s_base, s_small, atol=1e-5)
+
+    zh_base, th_base, _ = trkb.read_knowledge(z, trkb.normal)
+    zh_big, th_big, _ = trkb.read_knowledge(z_big, trkb.normal)
+    assert torch.allclose(th_base, th_big, atol=1e-5)
+    assert torch.allclose(zh_base, zh_big, atol=1e-5)
+
+    z_abn = torch.randn(4, 16, 64, requires_grad=True)
+    total_loss, _ = trkb.compute_total_loss(z, z_abn)
+    total_loss.backward()
+    assert torch.isfinite(z.grad).all() and z.grad.abs().sum() > 0
+    assert torch.isfinite(z_abn.grad).all() and z_abn.grad.abs().sum() > 0
+    assert torch.isfinite(trkb.normal.grad).all() and trkb.normal.grad.abs().sum() > 0
+
+
+def test_identical_inputs_cannot_exploit_static_kb_shortcut():
+    """Verify cross-query L_cls cannot drop below ln(2) when normal == abnormal representations."""
+    import math
+
+    cfg = TrKBConfig(
+        slots=16,
+        c_dim=32,
+        lambdas=(0.0, 0.0, 0.0, 1.0),
+        use_cross_query_cls=True,
+        lambda_balance=0.0,
+        lambda_align=0.0,
+    )
+    trkb = TripletKnowledgeBase(cfg)
+    opt = torch.optim.Adam(trkb.parameters(), lr=1e-2)
+
+    z_same = torch.randn(8, 16, 32)
+    for _ in range(25):
+        opt.zero_grad()
+        loss, d = trkb.compute_total_loss(z_same, z_same)
+        loss.backward()
+        opt.step()
+
+    assert d["l_cls"] >= math.log(2.0) - 1e-3, f"Static KB shortcut still possible: l_cls={d['l_cls']}"

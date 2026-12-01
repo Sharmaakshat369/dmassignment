@@ -47,6 +47,11 @@ class EASTKBSystemConfig:
     tau: float = 0.5
     lambdas: Tuple[float, float, float, float] = (0.5, 1.0, 0.5, 1.0)
     contrast_mode: str = "self_augment"
+    # Engineering refinements (MINIMAL_FIX_PLAN.md)
+    normalize_representations: bool = True
+    use_cross_query_cls: bool = True
+    lambda_balance: float = 0.5
+    lambda_align: float = 1.0
     
     # EAS specs
     epsilon: int = 10
@@ -58,7 +63,8 @@ class EASTKBSystemConfig:
     lr: float = 1e-4
     batch_size: int = 128
     epochs: int = 100
-    patience: int = 5
+    patience: int = 10
+    early_stopping: bool = False
     seed: int = 42
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -88,6 +94,10 @@ class CompleteEASTKB(nn.Module):
             tau=cfg.tau,
             lambdas=cfg.lambdas,
             contrast_mode=cfg.contrast_mode,
+            normalize_representations=cfg.normalize_representations,
+            use_cross_query_cls=cfg.use_cross_query_cls,
+            lambda_balance=cfg.lambda_balance,
+            lambda_align=cfg.lambda_align,
         )
         self.trkb = TripletKnowledgeBase(trkb_cfg)
 
@@ -138,9 +148,25 @@ class EASTKBTrainer:
         self.best_loss: float = float("inf")
         self.best_epoch: int = 0
         self.bad_epochs: int = 0
+        self.step_score_mean: Optional[np.ndarray] = None
         self.score_mean: float = 0.0
         self.score_std: float = 1.0
         self.optimal_threshold: float = 3.0
+
+    _METRIC_KEYS = (
+        "l_spar",
+        "l_contrast",
+        "l_diversity",
+        "l_cls",
+        "l_balance",
+        "l_align",
+        "h_tok_nor",
+        "h_tok_abn",
+        "h_tok_gen",
+        "h_marg_nor",
+        "h_marg_abn",
+        "h_marg_gen",
+    )
 
     def set_seed(self, seed: int):
         torch.manual_seed(seed)
@@ -148,41 +174,53 @@ class EASTKBTrainer:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
 
-    def _train_epoch(
+    def _run_epoch(
         self,
         dataloader: DataLoader,
         donor_pool: torch.Tensor,
+        train: bool,
         max_batches: Optional[int] = None,
     ) -> Dict[str, float]:
-        self.model.train()
+        self.model.train(train)
         total_loss = 0.0
-        sum_losses = {"l_spar": 0.0, "l_contrast": 0.0, "l_diversity": 0.0, "l_cls": 0.0}
+        sum_losses = {k: 0.0 for k in self._METRIC_KEYS}
         total_samples = 0
 
         for b_idx, (xa_batch,) in enumerate(dataloader):
             if max_batches is not None and b_idx >= max_batches:
                 break
             B = xa_batch.size(0)
-            # Generate pseudo-anomalies via EAS
             xe_batch, _, _ = self.eas.generate_batch(xa_batch, donor_pool=donor_pool)
 
             xa = xa_batch.to(self.device)
             xe = xe_batch.to(self.device)
 
-            self.optimizer.zero_grad()
-            loss, loss_dict = self.model.forward_loss(xa, xe)
-            loss.backward()
-            self.optimizer.step()
+            with torch.set_grad_enabled(train):
+                loss, loss_dict = self.model.forward_loss(xa, xe)
+                if train:
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError(f"Non-finite training loss encountered at batch {b_idx}: {loss.item()}")
+                    self.optimizer.zero_grad()
+                    loss.backward()
+                    self.optimizer.step()
 
             total_loss += loss.item() * B
-            for k in sum_losses:
-                sum_losses[k] += loss_dict[k] * B
+            for k in self._METRIC_KEYS:
+                sum_losses[k] += loss_dict.get(k, 0.0) * B
             total_samples += B
 
         avg_loss = total_loss / max(total_samples, 1)
         metrics = {k: v / max(total_samples, 1) for k, v in sum_losses.items()}
         metrics["total_loss"] = avg_loss
         return metrics
+
+    def _train_epoch(
+        self,
+        dataloader: DataLoader,
+        donor_pool: torch.Tensor,
+        max_batches: Optional[int] = None,
+    ) -> Dict[str, float]:
+        return self._run_epoch(dataloader, donor_pool, train=True, max_batches=max_batches)
 
     @torch.no_grad()
     def _eval_epoch(
@@ -191,31 +229,7 @@ class EASTKBTrainer:
         donor_pool: torch.Tensor,
         max_batches: Optional[int] = None,
     ) -> Dict[str, float]:
-        self.model.eval()
-        total_loss = 0.0
-        sum_losses = {"l_spar": 0.0, "l_contrast": 0.0, "l_diversity": 0.0, "l_cls": 0.0}
-        total_samples = 0
-
-        for b_idx, (xa_batch,) in enumerate(dataloader):
-            if max_batches is not None and b_idx >= max_batches:
-                break
-            B = xa_batch.size(0)
-            xe_batch, _, _ = self.eas.generate_batch(xa_batch, donor_pool=donor_pool)
-
-            xa = xa_batch.to(self.device)
-            xe = xe_batch.to(self.device)
-
-            loss, loss_dict = self.model.forward_loss(xa, xe)
-
-            total_loss += loss.item() * B
-            for k in sum_losses:
-                sum_losses[k] += loss_dict[k] * B
-            total_samples += B
-
-        avg_loss = total_loss / max(total_samples, 1)
-        metrics = {k: v / max(total_samples, 1) for k, v in sum_losses.items()}
-        metrics["total_loss"] = avg_loss
-        return metrics
+        return self._run_epoch(dataloader, donor_pool, train=False, max_batches=max_batches)
 
     def fit(
         self,
@@ -265,9 +279,19 @@ class EASTKBTrainer:
 
         for epoch in range(start_epoch, epochs + 1):
             t0 = time.time()
-            train_m = self._train_epoch(tr_loader, tr_tensor, max_batches=max_batches)
-            val_m = self._eval_epoch(va_loader, tr_tensor, max_batches=max_batches)
+            try:
+                train_m = self._train_epoch(tr_loader, tr_tensor, max_batches=max_batches)
+                val_m = self._eval_epoch(va_loader, tr_tensor, max_batches=max_batches)
+            except FloatingPointError as exc:
+                if verbose:
+                    print(f"Numerical instability detected at epoch {epoch}: {exc}. Halting safely.", flush=True)
+                break
             duration = time.time() - t0
+
+            if not (np.isfinite(train_m["total_loss"]) and np.isfinite(val_m["total_loss"])):
+                if verbose:
+                    print(f"Non-finite epoch metrics at epoch {epoch}. Halting safely.", flush=True)
+                break
 
             self.current_epoch = epoch
             record = {
@@ -278,16 +302,28 @@ class EASTKBTrainer:
                 "train_cont": train_m["l_contrast"],
                 "train_div": train_m["l_diversity"],
                 "train_cls": train_m["l_cls"],
+                "train_balance": train_m["l_balance"],
+                "train_align": train_m["l_align"],
+                "h_tok_nor": train_m["h_tok_nor"],
+                "h_tok_abn": train_m["h_tok_abn"],
+                "h_tok_gen": train_m["h_tok_gen"],
+                "h_marg_nor": train_m["h_marg_nor"],
+                "h_marg_abn": train_m["h_marg_abn"],
+                "h_marg_gen": train_m["h_marg_gen"],
                 "duration": duration,
             }
             self.history.append(record)
 
             if verbose:
-                print(f"Epoch {epoch:03d} [{duration:.1f}s]: "
-                      f"train_loss={train_m['total_loss']:.4f} "
-                      f"(spar={train_m['l_spar']:.3f}, cont={train_m['l_contrast']:.3f}, "
-                      f"div={train_m['l_diversity']:.3f}, cls={train_m['l_cls']:.3f}) | "
-                      f"val_loss={val_m['total_loss']:.4f}", flush=True)
+                print(
+                    f"Epoch {epoch:03d} [{duration:.1f}s]: "
+                    f"train_loss={train_m['total_loss']:.4f} "
+                    f"(spar={train_m['l_spar']:.3f}, cont={train_m['l_contrast']:.3f}, "
+                    f"div={train_m['l_diversity']:.3f}, cls={train_m['l_cls']:.3f}, "
+                    f"bal={train_m['l_balance']:.3f}, align={train_m['l_align']:.3f}) | "
+                    f"val_loss={val_m['total_loss']:.4f}",
+                    flush=True,
+                )
 
             # Best validation checkpointing & early stopping state
             if val_m["total_loss"] < self.best_loss:
@@ -303,7 +339,7 @@ class EASTKBTrainer:
             self.save_checkpoint(latest_ckpt_path, verbose=verbose)
             self._save_history_files(ckpt_path)
 
-            if self.bad_epochs >= self.cfg.patience:
+            if self.cfg.early_stopping and self.bad_epochs >= self.cfg.patience:
                 if verbose:
                     print(f"Early stopping triggered after {epoch} epochs (patience={self.cfg.patience}).", flush=True)
                 break
@@ -328,11 +364,32 @@ class EASTKBTrainer:
         return self
 
     @torch.no_grad()
+    def compute_raw_step_scores(self, windows: np.ndarray) -> np.ndarray:
+        """Computes raw per-window-step anomaly scores of shape (W, L)."""
+        self.model.eval()
+        batch_size = self.cfg.batch_size
+        chunks = []
+        for i in range(0, len(windows), batch_size):
+            wb = torch.from_numpy(windows[i : i + batch_size]).to(self.device)
+            chunks.append(self.model.score_batch(wb).cpu().numpy())
+        return np.concatenate(chunks, axis=0) if chunks else np.zeros((0, self.cfg.window), dtype=np.float32)
+
+    @torch.no_grad()
     def _calibrate_score_statistics(self, dataset: SMDDataset):
-        """Computes mu_val and sigma_val from validation set predictions for score normalization."""
-        raw_val_scores = self.compute_window_scores(dataset.val_windows, dataset.val_starts, len(dataset.val_split_raw))
-        self.score_mean = float(raw_val_scores.mean())
-        self.score_std = float(raw_val_scores.std()) + 1e-8
+        """Computes validation-only per-step baseline mu_val_l and scalar (mu_val, sigma_val)."""
+        raw_val_steps = self.compute_raw_step_scores(dataset.val_windows)
+        if len(raw_val_steps) > 0:
+            self.step_score_mean = raw_val_steps.mean(axis=0).astype(np.float32)
+        else:
+            self.step_score_mean = None
+        detrended_val_scores = self.compute_window_scores(
+            dataset.val_windows,
+            dataset.val_starts,
+            len(dataset.val_split_raw),
+            apply_step_detrend=True,
+        )
+        self.score_mean = float(detrended_val_scores.mean())
+        self.score_std = float(detrended_val_scores.std()) + 1e-8
 
     @torch.no_grad()
     def compute_window_scores(
@@ -340,6 +397,7 @@ class EASTKBTrainer:
         windows: np.ndarray,
         starts: np.ndarray,
         total_len: int,
+        apply_step_detrend: bool = True,
     ) -> np.ndarray:
         """Projects window predictions back to point-level series by averaging overlapping steps."""
         self.model.eval()
@@ -348,11 +406,18 @@ class EASTKBTrainer:
 
         batch_size = self.cfg.batch_size
         n_windows = len(windows)
+        step_baseline = (
+            self.step_score_mean[None, :]
+            if (apply_step_detrend and self.step_score_mean is not None)
+            else None
+        )
 
         for i in range(0, n_windows, batch_size):
             wb = torch.from_numpy(windows[i : i + batch_size]).to(self.device)
             sb = starts[i : i + batch_size]
             step_scores = self.model.score_batch(wb).cpu().numpy()  # (B, L)
+            if step_baseline is not None:
+                step_scores = step_scores - step_baseline
 
             for start, row in zip(sb, step_scores):
                 scores_accum[start : start + self.cfg.window] += row
@@ -363,7 +428,7 @@ class EASTKBTrainer:
 
     def score_series(self, windows: np.ndarray, starts: np.ndarray, total_len: int) -> np.ndarray:
         """Computes normalized anomaly score vector for a series: (Score - mu_val) / sigma_val."""
-        raw_scores = self.compute_window_scores(windows, starts, total_len)
+        raw_scores = self.compute_window_scores(windows, starts, total_len, apply_step_detrend=True)
         norm_scores = (raw_scores - self.score_mean) / self.score_std
         return norm_scores
 
@@ -387,7 +452,9 @@ class EASTKBTrainer:
         csv_tmp = output_dir / "training_history.csv.tmp"
         fieldnames = [
             "epoch", "duration", "train_loss", "train_spar",
-            "train_cont", "train_div", "train_cls", "val_loss",
+            "train_cont", "train_div", "train_cls", "train_balance",
+            "train_align", "h_tok_nor", "h_tok_abn", "h_tok_gen",
+            "h_marg_nor", "h_marg_abn", "h_marg_gen", "val_loss",
         ]
         with csv_tmp.open("w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -418,6 +485,7 @@ class EASTKBTrainer:
                 "torch": torch.get_rng_state(),
                 "eas_generator": self.eas.generator.get_state(),
             },
+            "step_score_mean": self.step_score_mean.tolist() if self.step_score_mean is not None else None,
             "score_mean": self.score_mean,
             "score_std": self.score_std,
             "optimal_threshold": self.optimal_threshold,
@@ -455,6 +523,8 @@ class EASTKBTrainer:
             self.best_epoch = 0
 
         self.bad_epochs = int(payload.get("bad_epochs", 0))
+        ssm = payload.get("step_score_mean")
+        self.step_score_mean = np.asarray(ssm, dtype=np.float32) if ssm is not None else None
         self.score_mean = float(payload.get("score_mean", 0.0))
         self.score_std = float(payload.get("score_std", 1.0))
         self.optimal_threshold = float(payload.get("optimal_threshold", 3.0))
